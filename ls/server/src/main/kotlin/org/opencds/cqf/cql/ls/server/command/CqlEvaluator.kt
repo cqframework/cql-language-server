@@ -900,7 +900,9 @@ object CqlEvaluator {
                     breakpointHandler = breakpointHandler,
                 )
                 future.complete(Unit)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Catch Throwable, not Exception: an Error (e.g. NoClassDefFoundError) would
+                // otherwise be swallowed by executor.submit and this future would never complete.
                 future.completeExceptionally(e)
             }
         }
