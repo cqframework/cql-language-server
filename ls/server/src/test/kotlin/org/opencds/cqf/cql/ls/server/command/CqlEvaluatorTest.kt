@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import org.opencds.cqf.cql.engine.debug.BreakpointAction
 import org.opencds.cqf.cql.engine.debug.BreakpointHandler
@@ -38,6 +39,8 @@ import java.math.BigDecimal
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 
 class CqlEvaluatorTest {
     private val contentService = TestContentService()
@@ -1411,7 +1414,7 @@ class CqlEvaluatorTest {
             }
         val future =
             CqlEvaluator.evaluateStreaming(request, contentService, igContextManager, libraryResolutionManager, handler)
-        future.get()
+        future.get(STREAMING_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         assertTrue(future.isDone)
         assertFalse(future.isCancelled)
     }
@@ -1447,7 +1450,52 @@ class CqlEvaluatorTest {
             }
         val future =
             CqlEvaluator.evaluateStreaming(request, contentService, igContextManager, libraryResolutionManager, handler)
-        assertDoesNotThrow { future.get() }
+        assertDoesNotThrow { future.get(STREAMING_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
         assertTrue(future.isDone)
+    }
+
+    @Test
+    fun `evaluateStreaming completes exceptionally when evaluation throws an Error`() {
+        // An Error (e.g. NoClassDefFoundError from a dependency mismatch) is not an Exception.
+        // If evaluateStreaming only catches Exception, executor.submit swallows the Error and
+        // the returned future never completes, so callers block forever.
+        val request =
+            ExecuteCqlRequest(
+                fhirVersion = "R4",
+                rootDir = null,
+                optionsPath = null,
+                libraries =
+                    listOf(
+                        LibraryRequest(
+                            libraryName = "WithParam",
+                            libraryUri = "file:///any/path",
+                            libraryVersion = "1",
+                            terminologyUri = null,
+                            model = null,
+                            context = null,
+                            parameters = emptyList(),
+                        ),
+                    ),
+            )
+        val simulated = LinkageError("simulated linkage failure")
+        val handler =
+            object : BreakpointHandler {
+                override fun onBeforeExpression(
+                    elm: Element,
+                    state: State,
+                ): BreakpointAction {
+                    throw simulated
+                }
+            }
+        val future =
+            CqlEvaluator.evaluateStreaming(request, contentService, igContextManager, libraryResolutionManager, handler)
+        val thrown =
+            assertThrows<ExecutionException> { future.get(STREAMING_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+        assertSame(simulated, thrown.cause)
+        assertTrue(future.isCompletedExceptionally)
+    }
+
+    private companion object {
+        const val STREAMING_TIMEOUT_SECONDS = 30L
     }
 }
