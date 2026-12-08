@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+CQL_REPO=""
+LS_REPO=""
+
+usage() {
+    echo "Usage: $0 --cql-repo <path> --ls-repo <path>"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cql-repo)
+            CQL_REPO="${2:?Missing CQL repository path}"
+            shift 2
+            ;;
+        --ls-repo)
+            LS_REPO="${2:?Missing language server repository path}"
+            shift 2
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -z "$CQL_REPO" || -z "$LS_REPO" ]]; then
+    usage
+    exit 1
+fi
+
+if [[ ! -x "$CQL_REPO/gradlew" ]]; then
+    echo "$CQL_REPO/gradlew must be executable" >&2
+    exit 1
+fi
+
+if [[ ! -x "$LS_REPO/mvnw" ]]; then
+    echo "$LS_REPO/mvnw must be executable" >&2
+    exit 1
+fi
+
+CQL_REPO="$(cd "$CQL_REPO" && pwd -P)"
+LS_REPO="$(cd "$LS_REPO" && pwd -P)"
+
+echo "CQL repository: $CQL_REPO"
+echo "Language server repository: $LS_REPO"
+echo "Validating VSCode extension..."
+
+EXTENSION_JAR="$(find "$HOME/.vscode/extensions" \
+    -type f \
+    -path '*/cqframework.cql-*/dist/java-support/jars/cql-ls-server-*.jar')"
+
+if [[ -z "$EXTENSION_JAR" ]]; then
+    echo "Installed language server JAR not found" >&2
+    exit 1
+fi
+
+if [[ "$EXTENSION_JAR" == *$'\n'* ]]; then
+    echo "Multiple installed language server JARs found:" >&2
+    echo "$EXTENSION_JAR" >&2
+    exit 1
+fi
+
+echo "Installed language server JAR: $EXTENSION_JAR"
+
+JAR_NAME="$(basename "$EXTENSION_JAR")"
+EXPECTED_LS_VERSION="${JAR_NAME#cql-ls-server-}"
+EXPECTED_LS_VERSION="${EXPECTED_LS_VERSION%.jar}"
+EXPECTED_LS_TAG="v${EXPECTED_LS_VERSION}"
+
+echo "Current plugin version: $EXPECTED_LS_TAG"
+echo "Checking local version..."
+
+CURRENT_LS_TAG="$(git -C "$LS_REPO" describe --tags --exact-match HEAD 2>/dev/null || true)"
+
+if [[ "$CURRENT_LS_TAG" != "$EXPECTED_LS_TAG" ]]; then
+    echo "Language server version mismatch." >&2
+    echo "Please check out correct version: git checkout $EXPECTED_LS_TAG" >&2
+    exit 1
+fi
+
+echo "Building and publishing CQL..."
+
+CQL_VERSION="$("$CQL_REPO/gradlew" -p "$CQL_REPO" -q properties | grep '^version:' | cut -d ' ' -f 2)"
+
+echo "CQL version: $CQL_VERSION"
+
+"$CQL_REPO/gradlew" -p "$CQL_REPO" publishToMavenLocal
+#(cd "$CQL_REPO" && ./gradlew publishToMavenLocal)
+
+echo "Building language server with engine version: $CQL_VERSION"
+
+#(cd "$LS_REPO" && ./mvnw clean package -Dcql.version="$CQL_VERSION" -DskipTests)
+"$LS_REPO/mvnw" -f "$LS_REPO/pom.xml" clean package -Dcql.version="$CQL_VERSION" -DskipTests
+
+echo "Locating language server JAR..."
+
+LS_JAR="$(find "$LS_REPO/ls/server/target" \
+    -maxdepth 1 \
+    -type f \
+    -name 'cql-ls-server-*.jar')"
+
+if [[ -z "$LS_JAR" ]]; then
+    echo "Language server JAR not found" >&2
+    exit 1
+fi
+
+echo "New language server JAR: $LS_JAR"
+
+if [[ ! -e "$EXTENSION_JAR.bak" ]]; then
+    echo "Backing up original language server JAR..."
+    cp "$EXTENSION_JAR" "$EXTENSION_JAR.bak"
+fi
+
+echo "Deploying local language server JAR..."
+
+cp "$LS_JAR" "$EXTENSION_JAR.tmp"
+mv -f "$EXTENSION_JAR.tmp" "$EXTENSION_JAR"
+
+echo "Language server JAR deployed successfully"
+echo "Checking for running language server..."
+
+LS_PID="$(pgrep -f 'cql-ls-server.*\.jar' || true)"
+
+if [[ -z "$LS_PID" ]]; then
+    echo "No running language server found."
+elif [[ "$LS_PID" == *$'\n'* ]]; then
+    echo "Multiple language server processes found." >&2
+    echo "Please restart the language server manually."
+else
+    echo "Restarting language server (PID: $LS_PID)..."
+    kill "$LS_PID"
+fi
+
+echo "Local deploy complete."
+echo "Please make sure VSCode is running in extension debug mode: code --inspect-extensions=9333 ."
+echo "Java debugger at localhost:1044."
