@@ -20,8 +20,8 @@
 
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
-        <cqf-fhir-cr.version>4.17.0</cqf-fhir-cr.version>
-        <cql.version>5.8.0</cql.version>
+        <cqf-fhir-cr.version>4.18.0</cqf-fhir-cr.version>
+        <cql.version>5.9.0</cql.version>
         <logback.version>1.2.13</logback.version>
         <slf4j.version>1.7.36</slf4j.version>
         <picocli.version>4.6.1</picocli.version>
@@ -91,6 +91,22 @@
                 <version>${cqf-fhir-cr.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
+            </dependency>
+            <!--
+              cqf-fhir-cql and cqf-fhir-utility are Kotlin Multiplatform modules since 4.18.0.
+              Their root artifacts are empty stubs that only Gradle can resolve (via .module
+              metadata); Maven consumers must use the -jvm artifacts. cqf-fhir-bom does not
+              manage the -jvm artifacts, so their versions are pinned here.
+            -->
+            <dependency>
+                <groupId>org.opencds.cqf.fhir</groupId>
+                <artifactId>cqf-fhir-cql-jvm</artifactId>
+                <version>${cqf-fhir-cr.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.opencds.cqf.fhir</groupId>
+                <artifactId>cqf-fhir-utility-jvm</artifactId>
+                <version>${cqf-fhir-cr.version}</version>
             </dependency>
 
             <!-- CQL -->
