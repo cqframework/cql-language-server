@@ -4,9 +4,27 @@ set -euo pipefail
 
 CQL_REPO=""
 LS_REPO=""
+RESTORE=false
 
 usage() {
     echo "Usage: $0 --cql-repo <path> --ls-repo <path>"
+}
+
+restart_language_server() {
+    echo "Checking for running language server..."
+
+    local LS_PID
+    LS_PID="$(pgrep -f 'cql-ls-server.*\.jar' || true)"
+
+    if [[ -z "$LS_PID" ]]; then
+        echo "No running language server found."
+    elif [[ "$LS_PID" == *$'\n'* ]]; then
+        echo "Multiple language server processes found." >&2
+        echo "Please restart the language server manually."
+    else
+        echo "Restarting language server (PID: $LS_PID)..."
+        kill "$LS_PID"
+    fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -23,6 +41,10 @@ while [[ $# -gt 0 ]]; do
             usage
             exit 0
             ;;
+        --restore)
+            RESTORE=true
+            shift
+            ;;
         *)
             echo "Unknown argument: $1" >&2
             usage
@@ -31,26 +53,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "$CQL_REPO" || -z "$LS_REPO" ]]; then
+if [[ "$RESTORE" == false ]] && [[ -z "$CQL_REPO" || -z "$LS_REPO" ]]; then
     usage
     exit 1
 fi
 
-if [[ ! -x "$CQL_REPO/gradlew" ]]; then
-    echo "$CQL_REPO/gradlew must be executable" >&2
-    exit 1
-fi
-
-if [[ ! -x "$LS_REPO/mvnw" ]]; then
-    echo "$LS_REPO/mvnw must be executable" >&2
-    exit 1
-fi
-
-CQL_REPO="$(cd "$CQL_REPO" && pwd -P)"
-LS_REPO="$(cd "$LS_REPO" && pwd -P)"
-
-echo "CQL repository: $CQL_REPO"
-echo "Language server repository: $LS_REPO"
 echo "Validating VSCode extension..."
 
 EXTENSION_JAR="$(find "$HOME/.vscode/extensions" \
@@ -69,6 +76,36 @@ if [[ "$EXTENSION_JAR" == *$'\n'* ]]; then
 fi
 
 echo "Installed language server JAR: $EXTENSION_JAR"
+
+if [[ "$RESTORE" == true ]]; then
+    if [[ ! -f "$EXTENSION_JAR.bak" ]]; then
+        echo "Error: No backup JAR found." >&2
+        exit 1
+    fi
+
+    mv -f "$EXTENSION_JAR.bak" "$EXTENSION_JAR" || exit 1
+
+    restart_language_server
+
+    echo "Original language server JAR restored."
+    exit 0
+fi
+
+if [[ ! -x "$CQL_REPO/gradlew" ]]; then
+    echo "$CQL_REPO/gradlew must be executable" >&2
+    exit 1
+fi
+
+if [[ ! -x "$LS_REPO/mvnw" ]]; then
+    echo "$LS_REPO/mvnw must be executable" >&2
+    exit 1
+fi
+
+CQL_REPO="$(cd "$CQL_REPO" && pwd -P)"
+LS_REPO="$(cd "$LS_REPO" && pwd -P)"
+
+echo "CQL repository: $CQL_REPO"
+echo "Language server repository: $LS_REPO"
 
 JAR_NAME="$(basename "$EXTENSION_JAR")"
 EXPECTED_LS_VERSION="${JAR_NAME#cql-ls-server-}"
@@ -98,7 +135,7 @@ echo "CQL version: $CQL_VERSION"
 echo "Building language server with engine version: $CQL_VERSION"
 
 #(cd "$LS_REPO" && ./mvnw clean package -Dcql.version="$CQL_VERSION" -DskipTests)
-"$LS_REPO/mvnw" -f "$LS_REPO/pom.xml" clean package -Dcql.version="$CQL_VERSION" -DskipTests
+"$LS_REPO/mvnw" -f "$LS_REPO/pom.xml" clean package -Dcql.version="$CQL_VERSION" -Dmaven.test.skip=true
 
 echo "Locating language server JAR..."
 
@@ -114,7 +151,7 @@ fi
 
 echo "New language server JAR: $LS_JAR"
 
-if [[ ! -e "$EXTENSION_JAR.bak" ]]; then
+if [[ ! -f "$EXTENSION_JAR.bak" ]]; then
     echo "Backing up original language server JAR..."
     cp "$EXTENSION_JAR" "$EXTENSION_JAR.bak"
 fi
@@ -125,19 +162,8 @@ cp "$LS_JAR" "$EXTENSION_JAR.tmp"
 mv -f "$EXTENSION_JAR.tmp" "$EXTENSION_JAR"
 
 echo "Language server JAR deployed successfully"
-echo "Checking for running language server..."
 
-LS_PID="$(pgrep -f 'cql-ls-server.*\.jar' || true)"
-
-if [[ -z "$LS_PID" ]]; then
-    echo "No running language server found."
-elif [[ "$LS_PID" == *$'\n'* ]]; then
-    echo "Multiple language server processes found." >&2
-    echo "Please restart the language server manually."
-else
-    echo "Restarting language server (PID: $LS_PID)..."
-    kill "$LS_PID"
-fi
+restart_language_server
 
 echo "Local deploy complete."
 echo "Please make sure VSCode is running in extension debug mode: code --inspect-extensions=9333 ."
