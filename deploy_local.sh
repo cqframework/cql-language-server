@@ -8,6 +8,7 @@ RESTORE=false
 
 usage() {
     echo "Usage: $0 --cql-repo <path> --ls-repo <path>"
+    echo "       $0 --restore"
 }
 
 restart_language_server() {
@@ -20,7 +21,7 @@ restart_language_server() {
         echo "No running language server found."
     elif [[ "$LS_PID" == *$'\n'* ]]; then
         echo "Multiple language server processes found." >&2
-        echo "Please restart the language server manually."
+        echo "Please restart the language server manually." >&2
     else
         echo "Restarting language server (PID: $LS_PID)..."
         kill "$LS_PID"
