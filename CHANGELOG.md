@@ -2,6 +2,11 @@
 
 
 
+## v5.3.0 (unreleased)
+
+* Fix Execute CQL ignoring `terminologyUri` and failing with a `NoOpRepository` null error outside an IG project (#162, #184)
+
+
 ## v5.2.0
 
 Date: 2026-12-16
