@@ -1,8 +1,14 @@
 package org.opencds.cqf.cql.ls.server.repository.ig.standard
 
 import ca.uhn.fhir.context.FhirContext
+import ca.uhn.fhir.model.api.IQueryParameterType
+import ca.uhn.fhir.rest.param.TokenParam
 import ca.uhn.fhir.rest.server.exceptions.ResourceNotFoundException
 import ca.uhn.fhir.util.BundleUtil
+import com.google.common.collect.ImmutableMultimap
+import com.google.common.collect.Multimap
+import org.hl7.fhir.instance.model.api.IBaseBundle
+import org.hl7.fhir.instance.model.api.IBaseResource
 import org.hl7.fhir.r4.model.Bundle
 import org.hl7.fhir.r4.model.ValueSet
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -226,5 +232,164 @@ class FederatedTerminologyRepoTest {
             )
 
         assertEquals(1, BundleUtil.toListOfResources(fhirContext, result).size)
+    }
+
+    // -----------------------------------------------------------------------
+    // _id searches must not change the caller's multimap
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun igStandardSearch_doesNotRemoveIdFromCallersMultimap() {
+        writeValueSet(projectA, "VS1")
+        val params = Searches.byId("VS1")!!
+
+        IgStandardRepository(fhirContext, projectA).search(Bundle::class.java, ValueSet::class.java, params)
+
+        assertTrue(params.containsKey("_id"), "caller's multimap lost _id: $params")
+    }
+
+    @Test
+    fun federatedSearch_doesNotRemoveIdFromCallersMultimap() {
+        writeValueSet(projectA, "OTHER")
+        writeValueSet(projectB, "VS1")
+        val params = Searches.byId("VS1")!!
+
+        FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+            .search(Bundle::class.java, ValueSet::class.java, params)
+
+        assertTrue(params.containsKey("_id"), "caller's multimap lost _id: $params")
+    }
+
+    @Test
+    fun search_idMatchesOneOfTwoInSecondProject_returnsExactlyOne() {
+        // Before the fix, project A's miss emptied the multimap and B returned both ValueSets.
+        writeValueSet(projectA, "OTHER")
+        writeValueSet(projectB, "VS-ONE")
+        writeValueSet(projectB, "VS-TWO")
+
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+        val results = searchById(repo, "VS-ONE")
+
+        assertEquals(listOf("VS-ONE"), results.map { it.idElement.idPart })
+    }
+
+    @Test
+    fun search_idExistsNowhereWithValueSetsInBothProjects_returnsEmptyBundle() {
+        // Before the fix, the fallback re-searched the first delegate with an emptied multimap
+        // and returned every ValueSet in it.
+        writeValueSet(projectA, "VS-A")
+        writeValueSet(projectB, "VS-B")
+
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+        val result = repo.search(Bundle::class.java, ValueSet::class.java, Searches.byId("DoesNotExist"))
+
+        assertEquals("searchset", result.type.toCode())
+        assertTrue(BundleUtil.toListOfResources(fhirContext, result).isEmpty())
+    }
+
+    @Test
+    fun search_unmodifiableMultimap_doesNotThrow() {
+        writeValueSet(projectA, "OTHER")
+        writeValueSet(projectB, "VS1")
+        val params = ImmutableMultimap.of<String, List<IQueryParameterType>>("_id", listOf(TokenParam("VS1")))
+
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+        val result = repo.search(Bundle::class.java, ValueSet::class.java, params)
+
+        assertEquals(1, BundleUtil.toListOfResources(fhirContext, result).size)
+    }
+
+    // -----------------------------------------------------------------------
+    // null searchParameters
+    // -----------------------------------------------------------------------
+
+    private val noParams: Multimap<String, List<IQueryParameterType>>? = null
+
+    @Test
+    fun search_nullSearchParameters_returnsAllWithoutNpe() {
+        writeValueSet(projectA, "VS-A")
+        writeValueSet(projectB, "VS-B")
+
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+        val result = repo.search(Bundle::class.java, ValueSet::class.java, noParams, null)
+
+        // First non-empty delegate wins.
+        assertEquals(listOf("VS-A"), BundleUtil.toListOfResources(fhirContext, result).map { it.idElement.idPart })
+    }
+
+    @Test
+    fun search_nullSearchParametersAndNoMatch_returnsEmptyBundle() {
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+        val result = repo.search(Bundle::class.java, ValueSet::class.java, noParams, null)
+
+        assertTrue(BundleUtil.toListOfResources(fhirContext, result).isEmpty())
+    }
+
+    // -----------------------------------------------------------------------
+    // A bad file in one delegate's folder doesn't stop the federation
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun search_unparseableFileInFirstProject_stillFindsValueSets() {
+        writeValueSet(projectA, "VS-A")
+        projectA.resolve("vocabulary/valueset/package.json").toFile().writeText("""{"name":"x","version":"1.0.0"}""")
+        projectA.resolve("vocabulary/valueset/broken.json").toFile().writeText("""{"resourceType":"ValueSet",""")
+        writeValueSet(projectB, "VS-B")
+
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
+
+        assertEquals(1, searchById(repo, "VS-A").size)
+        assertEquals(1, searchById(repo, "VS-B").size)
+    }
+
+    // -----------------------------------------------------------------------
+    // search: a delegate that throws is skipped, as read() does
+    // -----------------------------------------------------------------------
+
+    /** An [IgStandardRepository] whose search always throws, e.g. a scan that hits an unexpected error. */
+    private class ThrowingSearchRepo(
+        fhirContext: FhirContext,
+        root: Path,
+    ) : IgStandardRepository(fhirContext, root) {
+        var searchCalls = 0
+
+        override fun <B : IBaseBundle, T : IBaseResource> search(
+            bundleType: Class<B>,
+            resourceType: Class<T>,
+            searchParameters: Multimap<String, List<IQueryParameterType>>?,
+            headers: Map<String, String>?,
+        ): B {
+            searchCalls++
+            throw IllegalStateException("simulated search failure")
+        }
+    }
+
+    @Test
+    fun search_firstDelegateThrows_returnsSecondDelegatesMatch() {
+        writeValueSet(projectA, "VS1")
+        writeValueSet(projectB, "VS1")
+        val throwing = ThrowingSearchRepo(fhirContext, projectA)
+
+        val repo = FederatedTerminologyRepo(fhirContext, listOf(throwing, IgStandardRepository(fhirContext, projectB)))
+        val results = searchById(repo, "VS1")
+
+        assertEquals(1, throwing.searchCalls)
+        assertEquals(listOf("VS1"), results.map { it.idElement.idPart })
+    }
+
+    @Test
+    fun search_allDelegatesThrow_returnsEmptySearchsetBundle() {
+        writeValueSet(projectA, "VS1")
+        writeValueSet(projectB, "VS1")
+        val first = ThrowingSearchRepo(fhirContext, projectA)
+        val second = ThrowingSearchRepo(fhirContext, projectB)
+
+        val repo = FederatedTerminologyRepo(fhirContext, listOf(first, second))
+        val result = repo.search(Bundle::class.java, ValueSet::class.java, Searches.byId("VS1"))
+
+        assertEquals(1, first.searchCalls)
+        assertEquals(1, second.searchCalls)
+        assertEquals(Bundle.BundleType.SEARCHSET, result.type)
+        assertTrue(result.entry.isEmpty())
     }
 }

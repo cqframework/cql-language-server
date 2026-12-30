@@ -3,10 +3,12 @@ package org.opencds.cqf.cql.ls.server.repository.ig.standard
 import ca.uhn.fhir.context.FhirContext
 import ca.uhn.fhir.repository.IRepository
 import ca.uhn.fhir.rest.server.exceptions.ResourceNotFoundException
+import ca.uhn.fhir.util.BundleUtil
 import org.hl7.fhir.instance.model.api.IIdType
 import org.hl7.fhir.r4.model.Bundle
 import org.hl7.fhir.r4.model.IdType
 import org.hl7.fhir.r4.model.Patient
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
@@ -67,10 +69,12 @@ class BadDataTest {
     }
 
     @Test
-    fun searchThrowsBecauseOfInvalidContent() {
-        // If there's any invalid content in the directory, the search will fail
-        assertThrows(ResourceNotFoundException::class.java) {
-            repository.search(Bundle::class.java, Patient::class.java, Searches.builder().build())
-        }
+    fun searchSkipsInvalidContent() {
+        // Files that can't be parsed (InvalidContent, NoContent) are logged and skipped during the
+        // directory scan, so one bad file doesn't fail the whole search. MissingId (no id) and
+        // WrongResourceType (an Encounter) are skipped too; the remaining Patients are returned.
+        val bundle = repository.search(Bundle::class.java, Patient::class.java, Searches.builder().build())
+        val ids = BundleUtil.toListOfResources(FhirContext.forR4Cached(), bundle).map { it.idElement.idPart }.toSet()
+        assertEquals(setOf("DoesntMatchFilename", "WrongVersion"), ids)
     }
 }

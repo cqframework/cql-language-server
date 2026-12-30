@@ -47,7 +47,7 @@ class NoOpRepository(private val fhirContext: FhirContext) : IRepository {
     override fun <B : IBaseBundle, T : IBaseResource> search(
         aClass: Class<B>,
         aClass1: Class<T>,
-        multimap: Multimap<String, List<IQueryParameterType>>,
+        multimap: Multimap<String, List<IQueryParameterType>>?,
         map: Map<String, String>?,
     ): B {
         val factory = fhirContext.newBundleFactory()

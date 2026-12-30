@@ -41,8 +41,9 @@ import org.opencds.cqf.cql.ls.server.manager.registerCommonLibraryProviders
 import org.opencds.cqf.cql.ls.server.provider.ContentServiceModelInfoProvider
 import org.opencds.cqf.cql.ls.server.provider.FederatedLibrarySourceProvider
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.FederatedTerminologyRepo
+import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardConventions
+import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardEncodingBehavior
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardRepository
-import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardResourceCategory
 import org.opencds.cqf.cql.ls.server.utility.VersionReader
 import org.opencds.cqf.fhir.cql.CqlOptions
 import org.opencds.cqf.fhir.cql.Engines
@@ -59,6 +60,7 @@ import org.opencds.cqf.fhir.cql.engine.terminology.TerminologySettings.VALUESET_
 import org.opencds.cqf.fhir.utility.repository.ProxyRepository
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
+import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -448,49 +450,28 @@ object CqlEvaluator {
     }
 
     /**
-     * Returns true when the workspace federation already searches [terminologyPath]. Each workspace
-     * delegate is an [IgStandardRepository] rooted at `<project>/input`, which for terminology only
-     * looks under its `vocabulary` category directory. So a path is covered iff, as a normalized
-     * absolute path, it equals a workspace input directory or lies inside `<input>/vocabulary`.
-     * Anything else under `<input>` (e.g. `<input>/tests/vs`) is NOT searched by the workspace.
+     * Builds the terminology repository for one batch. When [terminologyUri] names an existing
+     * directory, an explicit repository rooted there is searched FIRST, ahead of every workspace
+     * delegate, so the client's choice always wins over a workspace project that defines the same
+     * value set URL. The workspace delegates are the fallback. With neither, a [NoOpRepository]
+     * is used. A null or blank [terminologyUri] means no explicit repository.
      *
-     * Expected behavior per platform (a sibling that merely shares a name prefix is NOT inside):
-     * | Platform      | terminologyPath         | workspace input | result |
-     * |---------------|-------------------------|-----------------|--------|
-     * | macOS/Linux   | /a/input                | /a/input        | true   |
-     * | macOS/Linux   | /a/input/vocabulary/vs  | /a/input        | true   |
-     * | macOS/Linux   | /a/input/tests/vs       | /a/input        | false  |
-     * | macOS/Linux   | /a/input2               | /a/input        | false  |
-     * | Windows `\`   | C:\a\input\vocabulary\vs | C:\a\input  | true   |
-     * | Windows `/`   | C:/a/input/vocabulary/vs | C:/a/input     | true   |
-     * | Windows `\`   | C:\a\input\tests         | C:\a\input   | false  |
+     * The explicit repository is always added, even when the path is inside a workspace project;
+     * the cost is an occasional duplicate scan of the same folder.
      */
-    internal fun isCoveredByWorkspace(
-        terminologyPath: java.nio.file.Path,
-        workspaceInputPaths: List<java.nio.file.Path>,
-    ): Boolean {
-        val target = terminologyPath.toAbsolutePath().normalize()
-        return workspaceInputPaths.any {
-            val input = it.toAbsolutePath().normalize()
-            target == input ||
-                target.startsWith(input.resolve(IgStandardRepository.CATEGORY_DIRECTORIES.getValue(IgStandardResourceCategory.TERMINOLOGY)))
-        }
-    }
-
-    private fun buildTerminologyRepo(
+    internal fun buildTerminologyRepo(
         fhirContext: FhirContext,
         terminologyUri: String?,
-        workspaceInputPaths: List<java.nio.file.Path>,
         workspaceDelegates: List<IRepository>,
         explicitRepos: MutableMap<String, IRepository?>,
     ): IRepository {
         val explicit: IRepository? =
-            terminologyUri?.let { uri ->
+            terminologyUri?.takeIf { it.isNotBlank() }?.let { uri ->
                 // containsKey (not getOrPut): a null result must be cached too, or it is recomputed.
                 if (explicitRepos.containsKey(uri)) {
                     explicitRepos[uri]
                 } else {
-                    createExplicitRepo(fhirContext, uri, workspaceInputPaths).also { explicitRepos[uri] = it }
+                    createExplicitRepo(fhirContext, uri).also { explicitRepos[uri] = it }
                 }
             }
         val delegates = listOfNotNull(explicit) + workspaceDelegates
@@ -501,23 +482,63 @@ object CqlEvaluator {
         }
     }
 
-    private fun createExplicitRepo(
+    /**
+     * Conventions for the explicit terminology folder: an arbitrary folder, not an IG, so no
+     * auto-detection. Flat layouts with [IgStandardConventions.FilenameMode.ID_ONLY] read every
+     * json/xml file under the folder, recursively, whatever its name or subfolder.
+     */
+    private val EXPLICIT_TERMINOLOGY_CONVENTIONS =
+        IgStandardConventions(
+            IgStandardConventions.FhirTypeLayout.FLAT,
+            IgStandardConventions.CategoryLayout.FLAT,
+            IgStandardConventions.CompartmentLayout.FLAT,
+            IgStandardConventions.FilenameMode.ID_ONLY,
+        )
+
+    /**
+     * Creates the repository for an explicit [terminologyUri], or returns null when the URI is
+     * invalid or doesn't name an existing directory. A path that doesn't exist is logged at info
+     * (clients send the default folder whether or not it exists); an invalid URI, a non-file URI,
+     * or a path that is a regular file is logged at warn.
+     *
+     * Every json/xml file under the folder is parsed (recursively). That is cheap for the folder
+     * clients send (`<project>/input/vocabulary/valueset`), but a URI that points at a whole
+     * `input/` folder parses every resource in the project. Files that can't be parsed are
+     * logged and skipped.
+     */
+    internal fun createExplicitRepo(
         fhirContext: FhirContext,
         terminologyUri: String,
-        workspaceInputPaths: List<java.nio.file.Path>,
     ): IRepository? {
-        return try {
-            val path = Paths.get(Uris.parseOrNull(terminologyUri)!!)
-            if (isCoveredByWorkspace(path, workspaceInputPaths)) {
-                log.debug("terminologyUri {} is inside a workspace input directory; not searching it twice", path)
-                null
-            } else {
-                IgStandardRepository(fhirContext, path)
-            }
-        } catch (e: Exception) {
-            log.warn("Ignoring invalid terminologyUri '{}': {}", terminologyUri, e.message)
-            null
+        val uri = Uris.parseOrNull(terminologyUri)
+        if (uri == null) {
+            log.warn("Ignoring terminologyUri '{}': not a valid URI", terminologyUri)
+            return null
         }
+        val path =
+            try {
+                Paths.get(uri)
+            } catch (e: Exception) {
+                log.warn("Ignoring terminologyUri '{}': not a file path ({})", terminologyUri, e.message)
+                return null
+            }
+        if (!Files.exists(path)) {
+            // Normal: clients send the default <project>/input/vocabulary/valueset URI even when
+            // the project has no such folder.
+            log.info("Ignoring terminologyUri '{}': {} does not exist", terminologyUri, path)
+            return null
+        }
+        if (!Files.isDirectory(path)) {
+            log.warn("Ignoring terminologyUri '{}': {} is not a directory", terminologyUri, path)
+            return null
+        }
+        return IgStandardRepository(
+            fhirContext,
+            path,
+            EXPLICIT_TERMINOLOGY_CONVENTIONS,
+            IgStandardEncodingBehavior.DEFAULT,
+            null,
+        )
     }
 
     private fun evaluateBatch(
@@ -854,7 +875,6 @@ object CqlEvaluator {
                     buildTerminologyRepo(
                         fhirContext,
                         terminologyUri,
-                        workspaceInputPaths,
                         workspaceDelegates,
                         explicitRepos,
                     )
@@ -901,11 +921,12 @@ object CqlEvaluator {
      *
      * Across batches, two resources are shared when their discriminating key matches:
      * - Terminology repositories: the workspace input-directory repositories are built once
-     *   per request and shared by every batch. A batch whose terminologyUri is set additionally
-     *   searches an [IgStandardRepository] rooted at that path FIRST (built once per distinct
-     *   terminologyUri), then falls back to the workspace repositories. The explicit repository
-     *   is skipped when the path lies inside a workspace input directory already searched
-     *   (see [isCoveredByWorkspace]). With neither, a [NoOpRepository] is used.
+     *   per request and shared by every batch. A batch whose terminologyUri names an existing
+     *   directory always searches a repository rooted at that path FIRST (built once per
+     *   distinct terminologyUri, with flat conventions, no auto-detection), then falls back to
+     *   the workspace repositories, so the explicit folder's copy of a value set wins. An
+     *   invalid or missing terminologyUri is logged and ignored. With neither, a
+     *   [NoOpRepository] is used.
      * - [EvaluationSettings] (libraryCache): keyed by optionsPath — compiled ELM for
      *   helper libraries (FHIRHelpers, QICore) produced by batch N is reused by batch N+1
      *   without recompilation. Safe because [VersionedIdentifier] includes the library's

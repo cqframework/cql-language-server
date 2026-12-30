@@ -1,7 +1,9 @@
 package org.opencds.cqf.cql.ls.server.command
 
 import ca.uhn.fhir.context.FhirContext
+import ca.uhn.fhir.model.api.IQueryParameterType
 import com.google.common.collect.ArrayListMultimap
+import com.google.common.collect.Multimap
 import org.hl7.fhir.r4.model.Patient
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -93,6 +95,19 @@ class NoOpRepositoryTest {
                 org.hl7.fhir.r4.model.Bundle::class.java,
                 org.hl7.fhir.r4.model.ValueSet::class.java,
                 ArrayListMultimap.create(),
+                null,
+            )
+        assertNotNull(result)
+        assertEquals(0, result.entry.size)
+    }
+
+    @Test
+    fun `search accepts null search parameters and returns empty bundle`() {
+        val result =
+            repo.search(
+                org.hl7.fhir.r4.model.Bundle::class.java,
+                org.hl7.fhir.r4.model.ValueSet::class.java,
+                null as Multimap<String, List<IQueryParameterType>>?,
                 null,
             )
         assertNotNull(result)

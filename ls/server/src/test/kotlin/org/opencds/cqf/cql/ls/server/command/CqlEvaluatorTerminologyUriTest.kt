@@ -6,8 +6,6 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.condition.EnabledOnOs
-import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import org.opencds.cqf.cql.ls.core.ContentService
 import org.opencds.cqf.cql.ls.server.manager.IgContextManager
@@ -26,86 +24,6 @@ import java.nio.file.Paths
  */
 class CqlEvaluatorTerminologyUriTest {
     private val nullParamError = "Parameter specified as non-null is null"
-
-    // -------------------------------------------------------------------------
-    // isCoveredByWorkspace: covered iff equal to a workspace input dir, or inside <input>/vocabulary
-    //
-    // Expected behavior per platform:
-    // | Platform    | terminologyPath          | workspace input | result |
-    // |-------------|--------------------------|-----------------|--------|
-    // | macOS/Linux | /a/input                 | /a/input        | true   |
-    // | macOS/Linux | /a/input/vocabulary/vs   | /a/input        | true   |
-    // | macOS/Linux | /a/input/tests/vs        | /a/input        | false  |
-    // | macOS/Linux | /a/input2                | /a/input        | false  |
-    // | macOS/Linux | /b/other                 | /a/input        | false  |
-    // | Windows \   | C:\a\input\vocabulary\vs | C:\a\input    | true   |
-    // | Windows /   | C:/a/input/vocabulary/vs | C:/a/input      | true   |
-    // | Windows \   | C:\a\input\tests         | C:\a\input     | false  |
-    // | Windows \   | C:\a\input2              | C:\a\input     | false  |
-    // -------------------------------------------------------------------------
-
-    private fun covered(
-        path: String,
-        vararg workspace: String,
-    ) = CqlEvaluator.isCoveredByWorkspace(Paths.get(path), workspace.map { Paths.get(it) })
-
-    @Test
-    fun `path inside workspace input is covered`() {
-        assertTrue(covered("/a/input/vocabulary/valueset", "/a/input"))
-    }
-
-    @Test
-    fun `path under input but outside vocabulary is not covered`() {
-        assertFalse(covered("/a/input/tests/vs", "/a/input"))
-        assertFalse(covered("/a/input/other", "/a/input"))
-        assertFalse(covered("/a/input/vocabularyx", "/a/input"))
-    }
-
-    @Test
-    fun `path equal to workspace input is covered`() {
-        assertTrue(covered("/a/input", "/a/input"))
-    }
-
-    @Test
-    fun `non-normalized path inside workspace input is covered`() {
-        assertTrue(covered("/a/input/vocabulary/../vocabulary/valueset", "/a/input"))
-    }
-
-    @Test
-    fun `sibling sharing a name prefix is not covered`() {
-        assertFalse(covered("/a/input2", "/a/input"))
-    }
-
-    @Test
-    fun `unrelated path is not covered`() {
-        assertFalse(covered("/b/other", "/a/input"))
-    }
-
-    @Test
-    fun `no workspace inputs means not covered`() {
-        assertFalse(covered("/a/input"))
-    }
-
-    @Test
-    fun `covered when any of several workspace inputs contains the path`() {
-        assertTrue(covered("/c/input/vocabulary/vs", "/a/input", "/c/input"))
-    }
-
-    @Test
-    @EnabledOnOs(OS.WINDOWS)
-    fun `windows backslash path inside workspace input is covered`() {
-        assertTrue(covered("C:\\a\\input\\vocabulary\\vs", "C:\\a\\input"))
-        assertFalse(covered("C:\\a\\input\\tests", "C:\\a\\input"))
-        assertFalse(covered("C:\\a\\input2", "C:\\a\\input"))
-    }
-
-    @Test
-    @EnabledOnOs(OS.WINDOWS)
-    fun `windows forward slash path inside workspace input is covered`() {
-        assertTrue(covered("C:/a/input/vocabulary/vs", "C:/a/input"))
-        assertTrue(covered("C:/a/input/vocabulary/vs", "C:\\a\\input"))
-        assertFalse(covered("C:/a/input2", "C:/a/input"))
-    }
 
     // -------------------------------------------------------------------------
     // End-to-end fixtures (written to @TempDir)
@@ -135,15 +53,38 @@ class CqlEvaluatorTerminologyUriTest {
         path.toFile().writeText(text)
     }
 
-    private fun writeValueSet(dir: Path) =
-        write(
-            dir.resolve("example-codes.json"),
-            """
-            {"resourceType":"ValueSet","id":"example-codes","url":"$vsUrl","status":"active",
-             "compose":{"include":[{"system":"$csUrl","concept":[{"code":"a"}]}]},
-             "expansion":{"timestamp":"2024-01-01T00:00:00Z","contains":[{"system":"$csUrl","code":"a"}]}}
-            """.trimIndent(),
-        )
+    /** Writes the value set under test; [code] is its only member (the observation has code `a`). */
+    private fun writeValueSet(
+        dir: Path,
+        code: String = "a",
+    ) = write(
+        dir.resolve("example-codes.json"),
+        """
+        {"resourceType":"ValueSet","id":"example-codes","url":"$vsUrl","status":"active",
+         "compose":{"include":[{"system":"$csUrl","concept":[{"code":"$code"}]}]},
+         "expansion":{"timestamp":"2024-01-01T00:00:00Z","contains":[{"system":"$csUrl","code":"$code"}]}}
+        """.trimIndent(),
+    )
+
+    /** Creates a minimal IG project (ig.ini + input/cql) at [ig]. */
+    private fun writeIg(ig: Path) {
+        Files.createDirectories(ig.resolve("input/cql"))
+        write(ig.resolve("ig.ini"), "[IG]\nig = input/ImplementationGuide-x.json\n")
+    }
+
+    /**
+     * A resolution manager over [igs] (in order) that doesn't need a real ImplementationGuide.
+     * Each IG gets its own package id and canonical (the index is keyed by canonical).
+     */
+    private fun managerFor(vararg igs: Path): LibraryResolutionManager =
+        object : LibraryResolutionManager(igs.map { WorkspaceFolder(it.toUri().toString(), it.fileName.toString()) }) {
+            override fun readIgContextInfo(igIniFile: File): Pair<String, String>? {
+                val name = igIniFile.parentFile.name
+                return "example.$name" to "http://example.org/$name"
+            }
+        }
+
+    private val unableToLocate = "Unable to locate ValueSet"
 
     private class Fixture(val cqlDir: Path, val dataDir: Path)
 
@@ -215,25 +156,39 @@ class CqlEvaluatorTerminologyUriTest {
     }
 
     @Test
-    fun `plain folder without terminology does not raise the NoOpRepository null-parameter error`(
+    fun `plain folder without terminology reports the missing value set`(
         @TempDir tempDir: Path,
     ) {
         val fixture = writeCqlAndData(tempDir)
 
         val out = run(fixture, null)
 
+        assertTrue(out.contains(unableToLocate), out)
         assertFalse(out.contains(nullParamError), out)
         assertFalse(out.contains("NoOpRepository"), out)
     }
 
     @Test
-    fun `invalid terminologyUri is ignored rather than crashing`(
+    fun `invalid terminologyUri is ignored and reports the missing value set`(
         @TempDir tempDir: Path,
     ) {
         val fixture = writeCqlAndData(tempDir)
 
         val out = run(fixture, "not a valid uri \\ ::")
 
+        assertTrue(out.contains(unableToLocate), out)
+        assertFalse(out.contains(nullParamError), out)
+    }
+
+    @Test
+    fun `terminologyUri pointing at a folder that does not exist reports the missing value set`(
+        @TempDir tempDir: Path,
+    ) {
+        val fixture = writeCqlAndData(tempDir)
+
+        val out = run(fixture, tempDir.resolve("does-not-exist").toUri().toString())
+
+        assertTrue(out.contains(unableToLocate), out)
         assertFalse(out.contains(nullParamError), out)
     }
 
@@ -287,6 +242,45 @@ class CqlEvaluatorTerminologyUriTest {
             }
 
         val out = run(fixture, terminology.toUri().toString(), manager)
+
+        assertTrue(out.contains("Has Coded Observation=true"), out)
+    }
+
+    @Test
+    fun `IG workspace with a type folder still searches a terminologyUri under vocabulary`(
+        @TempDir tempDir: Path,
+    ) {
+        // input/tests/patient makes autoDetect pick DIRECTORY_PER_TYPE, so the workspace
+        // repository only reads input/vocabulary/valueset and never sees input/vocabulary/custom.
+        val fixture = writeCqlAndData(tempDir)
+        val ig = tempDir.resolve("ig")
+        writeIg(ig)
+        write(ig.resolve("input/tests/patient/p1.json"), """{"resourceType":"Patient","id":"p1"}""")
+        val custom = ig.resolve("input/vocabulary/custom")
+        writeValueSet(custom)
+
+        val out = run(fixture, custom.toUri().toString(), managerFor(ig))
+
+        assertTrue(out.contains("Has Coded Observation=true"), out)
+    }
+
+    @Test
+    fun `terminologyUri wins over an earlier workspace project defining the same value set URL`(
+        @TempDir tempDir: Path,
+    ) {
+        val fixture = writeCqlAndData(tempDir)
+        val igA = tempDir.resolve("a")
+        val igB = tempDir.resolve("b")
+        writeIg(igA)
+        writeIg(igB)
+        // A's copy lacks code `a`; B's has it. A is listed first in the workspace.
+        writeValueSet(igA.resolve("input/vocabulary/valueset"), code = "zzz")
+        val vocabB = igB.resolve("input/vocabulary/valueset")
+        writeValueSet(vocabB)
+        val manager = managerFor(igA, igB)
+        assertEquals(2, manager.getInputDirectories().size)
+
+        val out = run(fixture, vocabB.toUri().toString(), manager)
 
         assertTrue(out.contains("Has Coded Observation=true"), out)
     }

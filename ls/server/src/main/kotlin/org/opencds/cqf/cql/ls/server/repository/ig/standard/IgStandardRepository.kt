@@ -13,6 +13,7 @@ import ca.uhn.fhir.rest.server.exceptions.ResourceNotFoundException
 import ca.uhn.fhir.rest.server.exceptions.UnclassifiedServerFailureException
 import ca.uhn.fhir.util.BundleBuilder
 import com.google.common.cache.CacheBuilder
+import com.google.common.collect.ArrayListMultimap
 import com.google.common.collect.BiMap
 import com.google.common.collect.ImmutableBiMap
 import com.google.common.collect.ImmutableMap
@@ -295,6 +296,24 @@ open class IgStandardRepository : IRepository {
         return path.fileName.toString().lowercase().startsWith(prefix.lowercase() + "-")
     }
 
+    /**
+     * Reads one file during a directory scan. Any [Exception] while reading the file is logged
+     * and the file is skipped, so one bad file doesn't fail the whole scan. Examples: a
+     * `package.json` or a half-edited resource, or a Library whose CQL attachment path is
+     * invalid (`InvalidPathException` from `IgStandardCqlContent.loadCqlContent`).
+     *
+     * [Error]s are not caught, on purpose: for example a `.rdf` file throws
+     * `NoClassDefFoundError` because Jena isn't on the classpath (#187), and that still fails
+     * the scan. Reading a single resource with [readResource] still throws.
+     */
+    private fun readForScan(path: Path): IBaseResource? =
+        try {
+            cachedReadResource(path)
+        } catch (e: Exception) {
+            log.warn("Skipping unreadable file during directory scan: {} ({})", path, e.message)
+            null
+        }
+
     @Suppress("UNCHECKED_CAST")
     protected open fun <T : IBaseResource> readDirectoryForResourceType(
         resourceClass: Class<T>,
@@ -315,9 +334,9 @@ open class IgStandardRepository : IRepository {
 
         try {
             Files.walk(path).use { paths ->
-                paths.filter(resourceFileFilter)
+                paths.filter { Files.isRegularFile(it) && resourceFileFilter(it) }
                     .parallel()
-                    .map { cachedReadResource(it) }
+                    .map { readForScan(it) }
                     .filter { it != null }
                     .map { it!! }
                     .forEach { r ->
@@ -502,16 +521,19 @@ open class IgStandardRepository : IRepository {
             return builder.bundle as B
         }
 
+        // Work on a copy so the caller's multimap is never changed (a federated search passes the
+        // same multimap to several repositories, and the caller's may be unmodifiable).
+        val remainingParameters = ArrayListMultimap.create(searchParameters)
         val candidates: Collection<T>
-        if (searchParameters.containsKey("_id")) {
-            candidates = getIdCandidates(searchParameters["_id"], resourceIdMap, resourceType)
-            searchParameters.removeAll("_id")
+        if (remainingParameters.containsKey("_id")) {
+            candidates = getIdCandidates(remainingParameters["_id"], resourceIdMap, resourceType)
+            remainingParameters.removeAll("_id")
         } else {
             candidates = resourceIdMap.values
         }
 
         for (resource in candidates) {
-            if (allParametersMatch(searchParameters, resource)) {
+            if (allParametersMatch(remainingParameters, resource)) {
                 builder.addCollectionEntry(resource)
             }
         }

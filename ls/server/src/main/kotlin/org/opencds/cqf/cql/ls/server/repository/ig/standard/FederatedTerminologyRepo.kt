@@ -4,6 +4,7 @@ import ca.uhn.fhir.context.FhirContext
 import ca.uhn.fhir.model.api.IQueryParameterType
 import ca.uhn.fhir.repository.IRepository
 import ca.uhn.fhir.rest.api.MethodOutcome
+import ca.uhn.fhir.util.BundleBuilder
 import ca.uhn.fhir.util.BundleUtil
 import com.google.common.collect.Multimap
 import org.hl7.fhir.instance.model.api.IBaseBundle
@@ -66,25 +67,39 @@ class FederatedTerminologyRepo(
 
     /**
      * Searches each delegate in order and returns the first bundle that contains at least
-     * one resource entry. Returns an empty bundle from the first delegate when none match.
+     * one resource entry. Like [read], an exception from one delegate is logged (warn) and the
+     * next delegate is tried. Returns an empty searchset bundle when no delegate matches or
+     * every delegate fails. Delegates must not change [searchParameters] (see
+     * [IgStandardRepository.search]); null is passed through.
      */
+    @Suppress("UNCHECKED_CAST")
     override fun <B : IBaseBundle, T : IBaseResource> search(
         bundleType: Class<B>,
         resourceType: Class<T>,
-        searchParameters: Multimap<String, List<IQueryParameterType>>,
+        searchParameters: Multimap<String, List<IQueryParameterType>>?,
         headers: Map<String, String>?,
     ): B {
-        for (delegate in delegates) {
-            val result = delegate.search(bundleType, resourceType, searchParameters, headers)
+        for ((index, delegate) in delegates.withIndex()) {
+            val result =
+                try {
+                    delegate.search(bundleType, resourceType, searchParameters, headers)
+                } catch (e: Exception) {
+                    log.warn(
+                        "Terminology search for {} failed in repository {} ({}); trying the next one",
+                        resourceType.simpleName,
+                        index,
+                        delegate.javaClass.simpleName,
+                        e,
+                    )
+                    continue
+                }
             if (BundleUtil.toListOfResources(fhirContext, result).isNotEmpty()) {
                 return result
             }
         }
-        // No project had a match — return the empty bundle from the first delegate,
-        // or build a minimal empty bundle ourselves if there are no delegates.
-        return delegates.firstOrNull()
-            ?.search(bundleType, resourceType, searchParameters, headers)
-            ?: bundleType.getDeclaredConstructor().newInstance()
+        // No delegate had a match (or every delegate failed). Build the empty bundle directly rather than searching the
+        // first delegate again.
+        return BundleBuilder(fhirContext).apply { setType("searchset") }.bundle as B
     }
 
     /**
