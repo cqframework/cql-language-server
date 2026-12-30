@@ -16,21 +16,21 @@ class NoOpRepository(private val fhirContext: FhirContext) : IRepository {
     override fun <T : IBaseResource, I : IIdType> read(
         aClass: Class<T>,
         i: I,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): T {
         throw UnsupportedOperationException("Unimplemented method 'read'")
     }
 
     override fun <T : IBaseResource> create(
         t: T,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): MethodOutcome {
         throw UnsupportedOperationException("Unimplemented method 'create'")
     }
 
     override fun <T : IBaseResource> update(
         t: T,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): MethodOutcome {
         throw UnsupportedOperationException("Unimplemented method 'update'")
     }
@@ -38,7 +38,7 @@ class NoOpRepository(private val fhirContext: FhirContext) : IRepository {
     override fun <T : IBaseResource, I : IIdType> delete(
         aClass: Class<T>,
         i: I,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): MethodOutcome {
         throw UnsupportedOperationException("Unimplemented method 'delete'")
     }
@@ -48,7 +48,7 @@ class NoOpRepository(private val fhirContext: FhirContext) : IRepository {
         aClass: Class<B>,
         aClass1: Class<T>,
         multimap: Multimap<String, List<IQueryParameterType>>,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): B {
         val factory = fhirContext.newBundleFactory()
         factory.addResourcesToBundle(
@@ -66,7 +66,7 @@ class NoOpRepository(private val fhirContext: FhirContext) : IRepository {
         s: String,
         p: P,
         aClass1: Class<R>,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): R {
         throw UnsupportedOperationException("Unimplemented method 'invoke'")
     }
@@ -76,7 +76,7 @@ class NoOpRepository(private val fhirContext: FhirContext) : IRepository {
         s: String,
         p: P,
         aClass: Class<R>,
-        map: Map<String, String>,
+        map: Map<String, String>?,
     ): R {
         throw UnsupportedOperationException("Unimplemented method 'invoke'")
     }

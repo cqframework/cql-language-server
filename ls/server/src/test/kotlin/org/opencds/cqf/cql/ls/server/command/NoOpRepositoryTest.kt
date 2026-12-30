@@ -83,4 +83,34 @@ class NoOpRepositoryTest {
     fun `fhirContext returns configured context`() {
         assertEquals(fhirContext, repo.fhirContext())
     }
+
+    // The engine passes null headers; these must not throw a Kotlin null-parameter check.
+
+    @Test
+    fun `search accepts null headers and returns empty bundle`() {
+        val result =
+            repo.search(
+                org.hl7.fhir.r4.model.Bundle::class.java,
+                org.hl7.fhir.r4.model.ValueSet::class.java,
+                ArrayListMultimap.create(),
+                null,
+            )
+        assertNotNull(result)
+        assertEquals(0, result.entry.size)
+    }
+
+    @Test
+    fun `other operations accept null headers and fail only with UnsupportedOperationException`() {
+        val id = Patient().apply { id = "1" }.idElement
+        assertThrows(UnsupportedOperationException::class.java) { repo.read(Patient::class.java, id, null) }
+        assertThrows(UnsupportedOperationException::class.java) { repo.create(Patient(), null) }
+        assertThrows(UnsupportedOperationException::class.java) { repo.update(Patient(), null) }
+        assertThrows(UnsupportedOperationException::class.java) { repo.delete(Patient::class.java, id, null) }
+        assertThrows(UnsupportedOperationException::class.java) {
+            repo.invoke(Patient::class.java, "op", org.hl7.fhir.r4.model.Parameters(), Patient::class.java, null)
+        }
+        assertThrows(UnsupportedOperationException::class.java) {
+            repo.invoke(id, "op", org.hl7.fhir.r4.model.Parameters(), Patient::class.java, null)
+        }
+    }
 }

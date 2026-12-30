@@ -42,6 +42,7 @@ import org.opencds.cqf.cql.ls.server.provider.ContentServiceModelInfoProvider
 import org.opencds.cqf.cql.ls.server.provider.FederatedLibrarySourceProvider
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.FederatedTerminologyRepo
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardRepository
+import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardResourceCategory
 import org.opencds.cqf.cql.ls.server.utility.VersionReader
 import org.opencds.cqf.fhir.cql.CqlOptions
 import org.opencds.cqf.fhir.cql.Engines
@@ -446,6 +447,79 @@ object CqlEvaluator {
         }
     }
 
+    /**
+     * Returns true when the workspace federation already searches [terminologyPath]. Each workspace
+     * delegate is an [IgStandardRepository] rooted at `<project>/input`, which for terminology only
+     * looks under its `vocabulary` category directory. So a path is covered iff, as a normalized
+     * absolute path, it equals a workspace input directory or lies inside `<input>/vocabulary`.
+     * Anything else under `<input>` (e.g. `<input>/tests/vs`) is NOT searched by the workspace.
+     *
+     * Expected behavior per platform (a sibling that merely shares a name prefix is NOT inside):
+     * | Platform      | terminologyPath         | workspace input | result |
+     * |---------------|-------------------------|-----------------|--------|
+     * | macOS/Linux   | /a/input                | /a/input        | true   |
+     * | macOS/Linux   | /a/input/vocabulary/vs  | /a/input        | true   |
+     * | macOS/Linux   | /a/input/tests/vs       | /a/input        | false  |
+     * | macOS/Linux   | /a/input2               | /a/input        | false  |
+     * | Windows `\`   | C:\a\input\vocabulary\vs | C:\a\input  | true   |
+     * | Windows `/`   | C:/a/input/vocabulary/vs | C:/a/input     | true   |
+     * | Windows `\`   | C:\a\input\tests         | C:\a\input   | false  |
+     */
+    internal fun isCoveredByWorkspace(
+        terminologyPath: java.nio.file.Path,
+        workspaceInputPaths: List<java.nio.file.Path>,
+    ): Boolean {
+        val target = terminologyPath.toAbsolutePath().normalize()
+        return workspaceInputPaths.any {
+            val input = it.toAbsolutePath().normalize()
+            target == input ||
+                target.startsWith(input.resolve(IgStandardRepository.CATEGORY_DIRECTORIES.getValue(IgStandardResourceCategory.TERMINOLOGY)))
+        }
+    }
+
+    private fun buildTerminologyRepo(
+        fhirContext: FhirContext,
+        terminologyUri: String?,
+        workspaceInputPaths: List<java.nio.file.Path>,
+        workspaceDelegates: List<IRepository>,
+        explicitRepos: MutableMap<String, IRepository?>,
+    ): IRepository {
+        val explicit: IRepository? =
+            terminologyUri?.let { uri ->
+                // containsKey (not getOrPut): a null result must be cached too, or it is recomputed.
+                if (explicitRepos.containsKey(uri)) {
+                    explicitRepos[uri]
+                } else {
+                    createExplicitRepo(fhirContext, uri, workspaceInputPaths).also { explicitRepos[uri] = it }
+                }
+            }
+        val delegates = listOfNotNull(explicit) + workspaceDelegates
+        return if (delegates.isEmpty()) {
+            NoOpRepository(fhirContext)
+        } else {
+            FederatedTerminologyRepo(fhirContext, delegates)
+        }
+    }
+
+    private fun createExplicitRepo(
+        fhirContext: FhirContext,
+        terminologyUri: String,
+        workspaceInputPaths: List<java.nio.file.Path>,
+    ): IRepository? {
+        return try {
+            val path = Paths.get(Uris.parseOrNull(terminologyUri)!!)
+            if (isCoveredByWorkspace(path, workspaceInputPaths)) {
+                log.debug("terminologyUri {} is inside a workspace input directory; not searching it twice", path)
+                null
+            } else {
+                IgStandardRepository(fhirContext, path)
+            }
+        } catch (e: Exception) {
+            log.warn("Ignoring invalid terminologyUri '{}': {}", terminologyUri, e.message)
+            null
+        }
+    }
+
     private fun evaluateBatch(
         batch: MutableList<LibraryRequest>,
         fhirContext: FhirContext,
@@ -757,15 +831,11 @@ object CqlEvaluator {
             grouped.getOrPut(key) { mutableListOf() }.add(lib)
         }
 
-        val terminologyRepo: IRepository =
-            run {
-                val inputPaths = libraryResolutionManager.getInputDirectories()
-                if (inputPaths.isEmpty()) {
-                    NoOpRepository(fhirContext)
-                } else {
-                    FederatedTerminologyRepo(fhirContext, inputPaths)
-                }
-            }
+        // Workspace delegates are built once per request and shared by every batch.
+        val workspaceInputPaths = libraryResolutionManager.getInputDirectories()
+        val workspaceDelegates = FederatedTerminologyRepo.createDelegates(fhirContext, workspaceInputPaths)
+        // Explicit (terminologyUri) repositories are built once per distinct URI.
+        val explicitRepos = mutableMapOf<String, IRepository?>()
 
         val libraryCaches = mutableMapOf<String?, ConcurrentHashMap<VersionedIdentifier, CompiledLibrary>>()
         val allDetailed = mutableListOf<DetailedExpressionResult>()
@@ -779,6 +849,15 @@ object CqlEvaluator {
                         buildCqlOptions(request.optionsPath),
                         NpmProcessor(igContext),
                     ).withLibraryCache(sharedLibraryCache)
+                val terminologyUri = batch.first().terminologyUri
+                val terminologyRepo =
+                    buildTerminologyRepo(
+                        fhirContext,
+                        terminologyUri,
+                        workspaceInputPaths,
+                        workspaceDelegates,
+                        explicitRepos,
+                    )
                 val (results, detailed) =
                     evaluateBatch(
                         batch,
@@ -821,8 +900,12 @@ object CqlEvaluator {
      * subsequent patients in the batch.
      *
      * Across batches, two resources are shared when their discriminating key matches:
-     * - [IgStandardRepository] (terminology): keyed by terminologyUri — the ValueSet
-     *   directory is scanned at most once per unique path for the entire request.
+     * - Terminology repositories: the workspace input-directory repositories are built once
+     *   per request and shared by every batch. A batch whose terminologyUri is set additionally
+     *   searches an [IgStandardRepository] rooted at that path FIRST (built once per distinct
+     *   terminologyUri), then falls back to the workspace repositories. The explicit repository
+     *   is skipped when the path lies inside a workspace input directory already searched
+     *   (see [isCoveredByWorkspace]). With neither, a [NoOpRepository] is used.
      * - [EvaluationSettings] (libraryCache): keyed by optionsPath — compiled ELM for
      *   helper libraries (FHIRHelpers, QICore) produced by batch N is reused by batch N+1
      *   without recompilation. Safe because [VersionedIdentifier] includes the library's

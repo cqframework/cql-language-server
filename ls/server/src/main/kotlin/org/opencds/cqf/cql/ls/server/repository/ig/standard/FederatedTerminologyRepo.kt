@@ -25,28 +25,42 @@ import java.nio.file.Path
  * Named after [org.opencds.cqf.cql.ls.server.provider.FederatedLibrarySourceProvider] —
  * same "merge multiple sources into one" pattern.
  *
+ * Construct from prebuilt delegates via the constructor (e.g. an explicit terminology folder
+ * ahead of the workspace repositories), or from `input/` paths via [fromInputPaths].
+ *
  * @param fhirContext FHIR version context shared across all delegates.
- * @param inputPaths  List of `input/` directory paths, one per workspace project.
- *                    Each is used as the root for an [IgStandardRepository], which will
- *                    resolve `input/vocabulary/valueset/` automatically via convention detection.
+ * @param delegates   Repositories searched in order. [fromInputPaths] builds one
+ *                    [IgStandardRepository] per workspace project `input/` directory, which
+ *                    resolves `input/vocabulary/valueset/` via convention detection.
  */
 class FederatedTerminologyRepo(
     private val fhirContext: FhirContext,
-    inputPaths: List<Path>,
+    internal val delegates: List<IRepository>,
 ) : IRepository {
     companion object {
         private val log = LoggerFactory.getLogger(FederatedTerminologyRepo::class.java)
-    }
 
-    internal val delegates: List<IRepository> =
-        inputPaths.mapNotNull { path ->
-            try {
-                IgStandardRepository(fhirContext, path)
-            } catch (e: Exception) {
-                log.warn("Could not create terminology repository for {}: {}", path, e.message)
-                null
+        /** Creates a federation with one [IgStandardRepository] per `input/` path. */
+        fun fromInputPaths(
+            fhirContext: FhirContext,
+            inputPaths: List<Path>,
+        ): FederatedTerminologyRepo =
+            FederatedTerminologyRepo(fhirContext, createDelegates(fhirContext, inputPaths))
+
+        /** Builds one [IgStandardRepository] per path, skipping (with a warning) any that fail. */
+        fun createDelegates(
+            fhirContext: FhirContext,
+            inputPaths: List<Path>,
+        ): List<IRepository> =
+            inputPaths.mapNotNull { path ->
+                try {
+                    IgStandardRepository(fhirContext, path)
+                } catch (e: Exception) {
+                    log.warn("Could not create terminology repository for {}: {}", path, e.message)
+                    null
+                }
             }
-        }
+    }
 
     override fun fhirContext(): FhirContext = fhirContext
 

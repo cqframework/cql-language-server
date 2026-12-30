@@ -72,7 +72,7 @@ class FederatedTerminologyRepoTest {
     fun search_primaryProjectHasValueSet_returnsIt() {
         writeValueSet(projectA, "VS1")
 
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
         val results = searchById(repo, "VS1")
 
         assertEquals(1, results.size)
@@ -87,7 +87,7 @@ class FederatedTerminologyRepoTest {
     fun search_onlySecondProjectHasValueSet_returnsIt() {
         writeValueSet(projectB, "VS2")
 
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
         val results = searchById(repo, "VS2")
 
         assertEquals(1, results.size)
@@ -103,7 +103,7 @@ class FederatedTerminologyRepoTest {
         writeValueSet(projectA, "VSShared", url = "http://example.org/A")
         writeValueSet(projectB, "VSShared", url = "http://example.org/B")
 
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
         val results = searchById(repo, "VSShared")
 
         assertEquals(1, results.size)
@@ -116,7 +116,7 @@ class FederatedTerminologyRepoTest {
 
     @Test
     fun search_noProjectHasValueSet_returnsEmptyBundle() {
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
         val results = searchById(repo, "DoesNotExist")
 
         assertTrue(results.isEmpty())
@@ -128,7 +128,7 @@ class FederatedTerminologyRepoTest {
 
     @Test
     fun search_emptyDelegateList_returnsEmptyBundle() {
-        val repo = FederatedTerminologyRepo(fhirContext, emptyList())
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, emptyList())
         val result = repo.search(Bundle::class.java, ValueSet::class.java, Searches.byId("Any"))
 
         assertNotNull(result)
@@ -143,7 +143,7 @@ class FederatedTerminologyRepoTest {
     fun read_secondProjectHasValueSet_returnsIt() {
         writeValueSet(projectB, "VS-READ")
 
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
         val vs = repo.read(ValueSet::class.java, Ids.newId(ValueSet::class.java, "VS-READ"), null)
 
         assertNotNull(vs)
@@ -156,7 +156,7 @@ class FederatedTerminologyRepoTest {
 
     @Test
     fun read_resourceNotInAnyProject_throwsResourceNotFoundException() {
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
 
         assertThrows(ResourceNotFoundException::class.java) {
             repo.read(ValueSet::class.java, Ids.newId(ValueSet::class.java, "DoesNotExist"), null)
@@ -172,7 +172,59 @@ class FederatedTerminologyRepoTest {
         writeValueSet(projectA, "dummy") // ensure vocabulary dir exists for convention detection
         writeValueSet(projectB, "dummy")
 
-        val repo = FederatedTerminologyRepo(fhirContext, listOf(projectA, projectB))
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA, projectB))
         assertEquals(2, repo.delegates.size)
+    }
+
+    // -----------------------------------------------------------------------
+    // delegates constructor: explicit delegate is searched before workspace delegates
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun delegates_explicitDelegateSearchedBeforeWorkspaceDelegates() {
+        writeValueSet(projectA, "VS-SHARED", "http://example.org/explicit")
+        writeValueSet(projectB, "VS-SHARED", "http://example.org/workspace")
+        val explicit = IgStandardRepository(fhirContext, projectA)
+        val workspace = FederatedTerminologyRepo.createDelegates(fhirContext, listOf(projectB))
+
+        val repo = FederatedTerminologyRepo(fhirContext, listOf(explicit) + workspace)
+        val results = searchById(repo, "VS-SHARED")
+
+        assertEquals(1, results.size)
+        assertEquals("http://example.org/explicit", results.first().url)
+    }
+
+    @Test
+    fun delegates_fallsBackToWorkspaceWhenExplicitHasNoMatch() {
+        writeValueSet(projectA, "OTHER")
+        writeValueSet(projectB, "ONLY-IN-WORKSPACE")
+        val explicit = IgStandardRepository(fhirContext, projectA)
+        val workspace = FederatedTerminologyRepo.createDelegates(fhirContext, listOf(projectB))
+
+        val repo = FederatedTerminologyRepo(fhirContext, listOf(explicit) + workspace)
+
+        assertEquals(1, searchById(repo, "ONLY-IN-WORKSPACE").size)
+    }
+
+    // -----------------------------------------------------------------------
+    // IgStandardRepository rooted directly at a plain folder of ValueSet JSON
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun plainFolderOfValueSets_isFoundByIgStandardRepository() {
+        val plain = tempDir.resolve("plain").also { Files.createDirectories(it) }
+        plain.resolve("vs1.json").toFile().writeText(
+            """{"resourceType":"ValueSet","id":"vs1","url":"http://example.org/ValueSet/vs1"}""",
+        )
+
+        val repo = IgStandardRepository(fhirContext, plain)
+        val result =
+            repo.search(
+                Bundle::class.java,
+                ValueSet::class.java,
+                Searches.byUrl("http://example.org/ValueSet/vs1"),
+            )
+
+        assertEquals(1, BundleUtil.toListOfResources(fhirContext, result).size)
     }
 }
