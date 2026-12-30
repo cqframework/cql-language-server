@@ -12,7 +12,7 @@
     <parent>
         <groupId>org.opencds.cqf.cql.ls</groupId>
         <artifactId>cql-ls</artifactId>
-        <version>5.2.0-SNAPSHOT</version>
+        <version>5.3.0-SNAPSHOT</version>
         <relativePath>../../pom.xml</relativePath>
     </parent>
 
@@ -41,6 +41,42 @@
                     <artifactId>kotlin-stdlib-common</artifactId>
                 </exclusion>
             </exclusions>
+        </dependency>
+
+        <!--
+          Kotlin Multiplatform (KMP) libraries used directly by the LS. Since cqf-fhir-cr 4.18.0,
+          cqf-fhir-cr's POM depends on the KMP root artifacts (cqf-fhir-cql, cqf-fhir-utility),
+          which are empty stubs for Maven consumers (they only resolve correctly under Gradle).
+          The real classes live in the -jvm artifacts, so we declare every KMP library we import
+          explicitly rather than relying on transitive resolution.
+        -->
+        <dependency>
+            <groupId>org.opencds.cqf.fhir</groupId>
+            <artifactId>cqf-fhir-cql-jvm</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.opencds.cqf.fhir</groupId>
+            <artifactId>cqf-fhir-utility-jvm</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.cqframework</groupId>
+            <artifactId>engine-jvm</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.cqframework</groupId>
+            <artifactId>engine-fhir-jvm</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.cqframework</groupId>
+            <artifactId>cql-to-elm-jvm</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.cqframework</groupId>
+            <artifactId>elm-jvm</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.cqframework</groupId>
+            <artifactId>cql-jvm</artifactId>
         </dependency>
 
         <dependency>

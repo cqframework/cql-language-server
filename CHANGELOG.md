@@ -1,6 +1,15 @@
 # Change Log
 
 
+
+## v5.2.0
+
+Date: 2026-12-16
+
+* Upgrade to CQL 5.9.0 and clinical-reasoning 4.18.0 (#172)
+* Added script to deploy local engine to vscode plugin for testing changes (#169)
+
+
 ## v5.1.0
 
 Date: 2026-11-20
