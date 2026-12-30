@@ -3,11 +3,12 @@
 set -euo pipefail
 
 CQL_REPO=""
+CR_REPO=""
 LS_REPO=""
 RESTORE=false
 
 usage() {
-    echo "Usage: $0 --cql-repo <path> --ls-repo <path>"
+    echo "Usage: $0 --cql-repo <path> --ls-repo <path> --cr-repo <path>"
     echo "       $0 --restore"
 }
 
@@ -34,6 +35,10 @@ while [[ $# -gt 0 ]]; do
             CQL_REPO="${2:?Missing CQL repository path}"
             shift 2
             ;;
+        --cr-repo)
+            CR_REPO="${2:?Missing CQL repository path}"
+            shift 2
+            ;;
         --ls-repo)
             LS_REPO="${2:?Missing language server repository path}"
             shift 2
@@ -54,7 +59,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$RESTORE" == false ]] && [[ -z "$CQL_REPO" || -z "$LS_REPO" ]]; then
+if [[ "$RESTORE" == false ]] && [[ -z "$CQL_REPO" || -z "$LS_REPO"  || -z "$CR_REPO" ]]; then
     usage
     exit 1
 fi
@@ -97,12 +102,18 @@ if [[ ! -x "$CQL_REPO/gradlew" ]]; then
     exit 1
 fi
 
+if [[ ! -x "$CR_REPO/gradlew" ]]; then
+    echo "$CR_REPO/gradlew must be executable" >&2
+    exit 1
+fi
+
 if [[ ! -x "$LS_REPO/mvnw" ]]; then
     echo "$LS_REPO/mvnw must be executable" >&2
     exit 1
 fi
 
 CQL_REPO="$(cd "$CQL_REPO" && pwd -P)"
+CR_REPO="$(cd "$CR_REPO" && pwd -P)"
 LS_REPO="$(cd "$LS_REPO" && pwd -P)"
 
 echo "CQL repository: $CQL_REPO"
@@ -116,12 +127,13 @@ EXPECTED_LS_TAG="v${EXPECTED_LS_VERSION}"
 echo "Current plugin version: $EXPECTED_LS_TAG"
 echo "Checking local version..."
 
-CURRENT_LS_TAG="$(git -C "$LS_REPO" describe --tags --exact-match HEAD 2>/dev/null || true)"
+CURRENT_LS_TAG="$(git -C "$LS_REPO" describe --always --tags)"
 
 if [[ "$CURRENT_LS_TAG" != "$EXPECTED_LS_TAG" ]]; then
-    echo "Language server version mismatch." >&2
-    echo "Please check out correct version: git checkout $EXPECTED_LS_TAG" >&2
-    exit 1
+    echo "Warning: Language server version mismatch." >&2
+    echo "Expected: $EXPECTED_LS_TAG" >&2
+    echo "Current: ${CURRENT_LS_TAG}" >&2
+    echo "Proceeding with the currently checked-out version." >&2
 fi
 
 echo "Building and publishing CQL..."
@@ -130,13 +142,21 @@ CQL_VERSION="$("$CQL_REPO/gradlew" -p "$CQL_REPO" -q properties | grep '^version
 
 echo "CQL version: $CQL_VERSION"
 
-"$CQL_REPO/gradlew" -p "$CQL_REPO" publishToMavenLocal
-#(cd "$CQL_REPO" && ./gradlew publishToMavenLocal)
+(cd "$CQL_REPO" && ./gradlew publishToMavenLocal)
+
+echo "Building and publishing clinical-reasoning..."
+
+CR_VERSION="$("$CR_REPO/gradlew" -p "$CR_REPO" -q properties | grep '^version:' | cut -d ' ' -f 2)"
+
+echo "Clinical-reasoning version: $CR_VERSION"
+
+"$CR_REPO/gradlew" -p "$CR_REPO" \
+    --include-build "$CQL_REPO" \
+    clean publishToMavenLocal
 
 echo "Building language server with engine version: $CQL_VERSION"
 
-#(cd "$LS_REPO" && ./mvnw clean package -Dcql.version="$CQL_VERSION" -DskipTests)
-"$LS_REPO/mvnw" -f "$LS_REPO/pom.xml" clean package -Dcql.version="$CQL_VERSION" -Dmaven.test.skip=true
+(cd "$LS_REPO" && ./mvnw clean package -Dcql.version="$CQL_VERSION" -Dcqf-fhir-cr.version="$CR_VERSION" -DskipTests)
 
 echo "Locating language server JAR..."
 
