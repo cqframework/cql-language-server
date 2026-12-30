@@ -497,9 +497,8 @@ object CqlEvaluator {
 
     /**
      * Creates the repository for an explicit [terminologyUri], or returns null when the URI is
-     * invalid or doesn't name an existing directory. A path that doesn't exist is logged at info
-     * (clients send the default folder whether or not it exists); an invalid URI, a non-file URI,
-     * or a path that is a regular file is logged at warn.
+     * invalid or doesn't name an existing directory. Each of these cases is logged at warn: an
+     * invalid URI, a non-file URI, a path that doesn't exist, or a path that is a regular file.
      *
      * Every json/xml file under the folder is parsed (recursively). That is cheap for the folder
      * clients send (`<project>/input/vocabulary/valueset`), but a URI that points at a whole
@@ -523,9 +522,10 @@ object CqlEvaluator {
                 return null
             }
         if (!Files.exists(path)) {
-            // Normal: clients send the default <project>/input/vocabulary/valueset URI even when
-            // the project has no such folder.
-            log.info("Ignoring terminologyUri '{}': {} does not exist", terminologyUri, path)
+            // Not expected: vscode-cql and cql-mcp check that the folder exists and send null
+            // otherwise. Seeing this means the folder was removed after the client checked, or
+            // another caller sent a bad path.
+            log.warn("Ignoring terminologyUri '{}': {} does not exist", terminologyUri, path)
             return null
         }
         if (!Files.isDirectory(path)) {

@@ -157,14 +157,14 @@ class CqlEvaluatorExplicitTerminologyRepoTest {
     }
 
     @Test
-    fun `a folder that does not exist gives no repository and logs at info`() {
+    fun `a folder that does not exist gives no repository and logs a warning`() {
         val events =
             captureLogs {
                 assertNull(CqlEvaluator.createExplicitRepo(fhirContext, tempDir.resolve("missing").toUri().toString()))
             }
 
-        // Clients send the default valueset folder whether or not it exists, so this is not a warning.
-        assertEquals(listOf(Level.INFO), events.map { it.level })
+        // Clients check that the folder exists and send null otherwise, so a missing folder is unexpected.
+        assertEquals(listOf(Level.WARN), events.map { it.level })
     }
 
     @Test
