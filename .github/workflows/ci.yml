@@ -67,11 +67,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Cache Maven wrapper
-        uses: actions/cache@v6
-        with:
-          path: ~/.m2/wrapper
-          key: maven-wrapper-${{ runner.os }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+          cache: maven
       - name: Check formatting
         run: ./mvnw spotless:check
       - uses: mshick/add-pr-comment@v3
@@ -102,11 +98,6 @@ jobs:
           distribution: temurin
           cache: maven
 
-      - name: Cache Maven wrapper
-        uses: actions/cache@v6
-        with:
-          path: ~/.m2/wrapper
-          key: maven-wrapper-${{ runner.os }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
       - name: Build and test
         run: ./mvnw --batch-mode --no-transfer-progress prepare-package -Pci
         shell: bash
@@ -124,7 +115,7 @@ jobs:
           path: '**/target/site/jacoco/'
           if-no-files-found: ignore
 
-      - uses: madrapps/jacoco-report@v1
+      - uses: madrapps/jacoco-report@v1.8.0
         if: (success() || failure()) && github.event_name == 'pull_request' && runner.os == 'Linux'
         with:
           paths: |
