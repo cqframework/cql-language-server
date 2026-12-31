@@ -32,7 +32,8 @@ import java.nio.file.Path
  * @param fhirContext FHIR version context shared across all delegates.
  * @param delegates   Repositories searched in order. [fromInputPaths] builds one
  *                    [IgStandardRepository] per workspace project `input/` directory, which
- *                    resolves `input/vocabulary/valueset/` via convention detection.
+ *                    resolves `input/vocabulary/valueset/` via convention detection, with
+ *                    [IgStandardRepository.skipUnreadableFiles] on.
  */
 class FederatedTerminologyRepo(
     private val fhirContext: FhirContext,
@@ -48,14 +49,19 @@ class FederatedTerminologyRepo(
         ): FederatedTerminologyRepo =
             FederatedTerminologyRepo(fhirContext, createDelegates(fhirContext, inputPaths))
 
-        /** Builds one [IgStandardRepository] per path, skipping (with a warning) any that fail. */
+        /**
+         * Builds one [IgStandardRepository] per path, skipping (with a warning) any that fail.
+         * These are terminology repositories, so [IgStandardRepository.skipUnreadableFiles] is on:
+         * a file in a value set folder that can't be read is logged and skipped instead of
+         * failing the scan. (Data repositories stay strict.)
+         */
         fun createDelegates(
             fhirContext: FhirContext,
             inputPaths: List<Path>,
         ): List<IRepository> =
             inputPaths.mapNotNull { path ->
                 try {
-                    IgStandardRepository(fhirContext, path)
+                    IgStandardRepository(fhirContext, path, skipUnreadableFiles = true)
                 } catch (e: Exception) {
                     log.warn("Could not create terminology repository for {}: {}", path, e.message)
                     null

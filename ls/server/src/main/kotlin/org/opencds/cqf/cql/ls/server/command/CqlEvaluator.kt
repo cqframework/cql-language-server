@@ -498,12 +498,25 @@ object CqlEvaluator {
     /**
      * Creates the repository for an explicit [terminologyUri], or returns null when the URI is
      * invalid or doesn't name an existing directory. Each of these cases is logged at warn: an
-     * invalid URI, a non-file URI, a path that doesn't exist, or a path that is a regular file.
+     * invalid URI, a non-file URI, a path that doesn't exist, a path that is a regular file, or
+     * a path whose real path can't be resolved.
      *
      * Every json/xml file under the folder is parsed (recursively). That is cheap for the folder
      * clients send (`<project>/input/vocabulary/valueset`), but a URI that points at a whole
-     * `input/` folder parses every resource in the project. Files that can't be parsed are
-     * logged and skipped.
+     * `input/` folder parses every resource in the project. This is a terminology repository, so
+     * [IgStandardRepository.skipUnreadableFiles] is on: files that can't be parsed are logged and
+     * skipped. (The patient data repository stays strict.)
+     *
+     * Value sets must be unique within the folder, subfolders included. Two copies of a value set
+     * (e.g. an old copy under `archive/`) behave differently depending on their ids:
+     * - Different ids, same URL: both match, and the evaluation fails with "Multiple ValueSets
+     *   resolved for ...".
+     * - Same id: only one copy is kept, the file nearest the folder, and a warning naming both
+     *   paths is logged (see [IgStandardRepository]). The evaluation does not fail.
+     *
+     * A symlinked folder is resolved to its real path first, because the directory scan doesn't
+     * follow links. Only the top folder is resolved: symlinked subfolders inside it are not
+     * followed.
      */
     internal fun createExplicitRepo(
         fhirContext: FhirContext,
@@ -532,12 +545,22 @@ object CqlEvaluator {
             log.warn("Ignoring terminologyUri '{}': {} is not a directory", terminologyUri, path)
             return null
         }
+        // Files.walk (no FOLLOW_LINKS) treats a symlinked start folder as the link itself and
+        // scans nothing, so resolve it first.
+        val realPath =
+            try {
+                path.toRealPath()
+            } catch (e: Exception) {
+                log.warn("Ignoring terminologyUri '{}': cannot resolve {} ({})", terminologyUri, path, e.message)
+                return null
+            }
         return IgStandardRepository(
             fhirContext,
-            path,
+            realPath,
             EXPLICIT_TERMINOLOGY_CONVENTIONS,
             IgStandardEncodingBehavior.DEFAULT,
             null,
+            skipUnreadableFiles = true,
         )
     }
 

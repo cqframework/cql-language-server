@@ -5,7 +5,8 @@
 ## v5.3.0 (unreleased)
 
 * Fix Execute CQL ignoring `terminologyUri` and failing with a `NoOpRepository` null error outside an IG project (#162, #184)
-* Skip unreadable or non-FHIR files (with a warning) when scanning project folders, instead of failing the evaluation (#184)
+* Skip unreadable or non-FHIR files (with a warning) when scanning terminology folders (workspace value set folders and `terminologyUri`), instead of failing the evaluation; patient data folders still fail on an unreadable file (#184)
+* Log a warning when two files in a scanned folder have the same resource id, and always keep the file nearest the folder instead of an arbitrary one (#184)
 
 
 ## v5.2.0

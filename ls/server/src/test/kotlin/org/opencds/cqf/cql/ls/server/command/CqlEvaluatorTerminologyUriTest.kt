@@ -284,4 +284,24 @@ class CqlEvaluatorTerminologyUriTest {
 
         assertTrue(out.contains("Has Coded Observation=true"), out)
     }
+
+    @Test
+    fun `two value sets with the same URL under the terminologyUri folder report a duplicate`(
+        @TempDir tempDir: Path,
+    ) {
+        // Every subfolder is read, so an old copy under archive/ with a different id but the same
+        // URL is a second match. Value set URLs must be unique within the folder, subfolders included.
+        val fixture = writeCqlAndData(tempDir)
+        val terminology = tempDir.resolve("terminology")
+        writeValueSet(terminology)
+        write(
+            terminology.resolve("archive/example-codes-old.json"),
+            """{"resourceType":"ValueSet","id":"example-codes-old","url":"$vsUrl","status":"retired"}""",
+        )
+
+        val out = run(fixture, terminology.toUri().toString())
+
+        assertTrue(out.contains("Multiple ValueSets resolved for"), out)
+        assertFalse(out.contains("Has Coded Observation=true"), out)
+    }
 }

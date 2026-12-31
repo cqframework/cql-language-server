@@ -76,6 +76,15 @@ open class IgStandardRepository : IRepository {
     private val resourceMatcher: ResourceMatcher
     private var operationProvider: IRepositoryOperationProvider?
 
+    /**
+     * When true, a directory scan logs and skips a file it can't read instead of failing (see
+     * [readForScan]). Off by default, so a scan is strict: skipping a bad patient data file could
+     * change a clinical answer (a patient whose only Observation is malformed would get
+     * `exists([Observation])` = false instead of an error). Turn it on only for terminology
+     * repositories, where one bad file in a value set folder shouldn't hide the others.
+     */
+    val skipUnreadableFiles: Boolean
+
     private val resourceCache =
         CacheBuilder.newBuilder()
             .concurrencyLevel(10)
@@ -93,16 +102,29 @@ open class IgStandardRepository : IRepository {
 
     /**
      * Creates a new IgRepository with auto-detected conventions and default encoding behavior.
+     * See [skipUnreadableFiles] (default false: scans are strict). [JvmOverloads] keeps the
+     * two-argument JVM constructor for code compiled against earlier versions.
      */
-    constructor(fhirContext: FhirContext, root: Path) :
-        this(fhirContext, root, IgStandardConventions.autoDetect(root), IgStandardEncodingBehavior.DEFAULT, null)
+    @JvmOverloads
+    constructor(fhirContext: FhirContext, root: Path, skipUnreadableFiles: Boolean = false) :
+        this(
+            fhirContext,
+            root,
+            IgStandardConventions.autoDetect(root),
+            IgStandardEncodingBehavior.DEFAULT,
+            null,
+            skipUnreadableFiles,
+        )
 
+    /** See [skipUnreadableFiles] (default false: scans are strict). [JvmOverloads]: as above. */
+    @JvmOverloads
     constructor(
         fhirContext: FhirContext,
         root: Path,
         conventions: IgStandardConventions,
         encodingBehavior: IgStandardEncodingBehavior,
         operationProvider: IRepositoryOperationProvider?,
+        skipUnreadableFiles: Boolean = false,
     ) {
         this.fhirContext = requireNotNull(fhirContext) { "fhirContext cannot be null" }
         this.root = requireNotNull(root) { "root cannot be null" }
@@ -110,6 +132,7 @@ open class IgStandardRepository : IRepository {
         this.encodingBehavior = requireNotNull(encodingBehavior) { "encodingBehavior is required" }
         this.resourceMatcher = Repositories.getResourceMatcher(this.fhirContext)
         this.operationProvider = operationProvider
+        this.skipUnreadableFiles = skipUnreadableFiles
     }
 
     fun setOperationProvider(operationProvider: IRepositoryOperationProvider) {
@@ -297,23 +320,52 @@ open class IgStandardRepository : IRepository {
     }
 
     /**
-     * Reads one file during a directory scan. Any [Exception] while reading the file is logged
-     * and the file is skipped, so one bad file doesn't fail the whole scan. Examples: a
-     * `package.json` or a half-edited resource, or a Library whose CQL attachment path is
-     * invalid (`InvalidPathException` from `IgStandardCqlContent.loadCqlContent`).
+     * Reads one file during a directory scan.
      *
+     * By default ([skipUnreadableFiles] false) the scan is strict: an exception while reading
+     * the file propagates and fails the whole scan, as it did before #184 (except that
+     * directories are now skipped). This is what the patient data repository uses.
+     *
+     * With [skipUnreadableFiles] true (terminology repositories only), any [Exception] while
+     * reading the file is logged and the file is skipped, so one bad file doesn't fail the whole
+     * scan. Examples: a `package.json` or a half-edited resource, or a Library whose CQL
+     * attachment path is invalid (`InvalidPathException` from `IgStandardCqlContent.loadCqlContent`).
      * [Error]s are not caught, on purpose: for example a `.rdf` file throws
      * `NoClassDefFoundError` because Jena isn't on the classpath (#187), and that still fails
-     * the scan. Reading a single resource with [readResource] still throws.
+     * the scan.
+     *
+     * In both modes, directories are filtered out before this is called, and reading a single
+     * resource with [read] still throws.
      */
-    private fun readForScan(path: Path): IBaseResource? =
-        try {
+    private fun readForScan(path: Path): IBaseResource? {
+        if (!skipUnreadableFiles) return cachedReadResource(path)
+        return try {
             cachedReadResource(path)
         } catch (e: Exception) {
             log.warn("Skipping unreadable file during directory scan: {} ({})", path, e.message)
             null
         }
+    }
 
+    /**
+     * Order used to pick the copy kept when two files in one scan have the same resource id:
+     * the file nearest the scan folder (fewest path segments) first, then the first path in
+     * string order. This makes the winner independent of the parallel scan order.
+     */
+    private val duplicateIdOrder: Comparator<IBaseResource> =
+        compareBy<IBaseResource>(
+            { (it.getUserData(SOURCE_PATH_TAG) as? Path)?.nameCount ?: Int.MAX_VALUE },
+            { (it.getUserData(SOURCE_PATH_TAG) as? Path)?.toString() ?: "" },
+        )
+
+    /**
+     * Scans the folder for [resourceClass] and returns its resources keyed by id.
+     *
+     * Two files with the same resource id (e.g. `vs.json` and an old copy in `archive/vs.json`)
+     * can't both be kept. The scan logs a warning naming the id and both paths, and keeps the
+     * file chosen by [duplicateIdOrder] (the one nearest the scan folder). This applies in both
+     * modes; it is a warning, not an error.
+     */
     @Suppress("UNCHECKED_CAST")
     protected open fun <T : IBaseResource> readDirectoryForResourceType(
         resourceClass: Class<T>,
@@ -349,7 +401,29 @@ open class IgStandardRepository : IRepository {
                             )
                             return@forEach
                         }
-                        resources[r.idElement.toUnqualifiedVersionless()] = resourceClass.cast(r)
+                        val id = r.idElement.toUnqualifiedVersionless()
+                        val candidate = resourceClass.cast(r)
+                        // compute is atomic per key, so concurrent duplicates are always seen.
+                        var kept: T? = null
+                        var ignored: T? = null
+                        resources.compute(id) { _, existing ->
+                            if (existing == null) {
+                                candidate
+                            } else {
+                                val keepExisting = duplicateIdOrder.compare(existing, candidate) <= 0
+                                kept = if (keepExisting) existing else candidate
+                                ignored = if (keepExisting) candidate else existing
+                                kept
+                            }
+                        }
+                        ignored?.let { loser ->
+                            log.warn(
+                                "Duplicate resource id {} in directory scan: keeping {}, ignoring {}",
+                                id.value,
+                                kept?.getUserData(SOURCE_PATH_TAG),
+                                loser.getUserData(SOURCE_PATH_TAG),
+                            )
+                        }
                     }
             }
         } catch (e: IOException) {
