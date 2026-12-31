@@ -4,6 +4,7 @@ import ca.uhn.fhir.context.FhirContext
 import ca.uhn.fhir.model.api.IQueryParameterType
 import ca.uhn.fhir.repository.IRepository
 import ca.uhn.fhir.rest.api.MethodOutcome
+import ca.uhn.fhir.util.BundleBuilder
 import ca.uhn.fhir.util.BundleUtil
 import com.google.common.collect.Multimap
 import org.hl7.fhir.instance.model.api.IBaseBundle
@@ -25,52 +26,86 @@ import java.nio.file.Path
  * Named after [org.opencds.cqf.cql.ls.server.provider.FederatedLibrarySourceProvider] —
  * same "merge multiple sources into one" pattern.
  *
+ * Construct from prebuilt delegates via the constructor (e.g. an explicit terminology folder
+ * ahead of the workspace repositories), or from `input/` paths via [fromInputPaths].
+ *
  * @param fhirContext FHIR version context shared across all delegates.
- * @param inputPaths  List of `input/` directory paths, one per workspace project.
- *                    Each is used as the root for an [IgStandardRepository], which will
- *                    resolve `input/vocabulary/valueset/` automatically via convention detection.
+ * @param delegates   Repositories searched in order. [fromInputPaths] builds one
+ *                    [IgStandardRepository] per workspace project `input/` directory, which
+ *                    resolves `input/vocabulary/valueset/` via convention detection, with
+ *                    [IgStandardRepository.skipUnreadableFiles] on.
  */
 class FederatedTerminologyRepo(
     private val fhirContext: FhirContext,
-    inputPaths: List<Path>,
+    internal val delegates: List<IRepository>,
 ) : IRepository {
     companion object {
         private val log = LoggerFactory.getLogger(FederatedTerminologyRepo::class.java)
-    }
 
-    internal val delegates: List<IRepository> =
-        inputPaths.mapNotNull { path ->
-            try {
-                IgStandardRepository(fhirContext, path)
-            } catch (e: Exception) {
-                log.warn("Could not create terminology repository for {}: {}", path, e.message)
-                null
+        /** Creates a federation with one [IgStandardRepository] per `input/` path. */
+        fun fromInputPaths(
+            fhirContext: FhirContext,
+            inputPaths: List<Path>,
+        ): FederatedTerminologyRepo =
+            FederatedTerminologyRepo(fhirContext, createDelegates(fhirContext, inputPaths))
+
+        /**
+         * Builds one [IgStandardRepository] per path, skipping (with a warning) any that fail.
+         * These are terminology repositories, so [IgStandardRepository.skipUnreadableFiles] is on:
+         * a file in a value set folder that can't be read is logged and skipped instead of
+         * failing the scan. (Data repositories stay strict.)
+         */
+        fun createDelegates(
+            fhirContext: FhirContext,
+            inputPaths: List<Path>,
+        ): List<IRepository> =
+            inputPaths.mapNotNull { path ->
+                try {
+                    IgStandardRepository(fhirContext, path, skipUnreadableFiles = true)
+                } catch (e: Exception) {
+                    log.warn("Could not create terminology repository for {}: {}", path, e.message)
+                    null
+                }
             }
-        }
+    }
 
     override fun fhirContext(): FhirContext = fhirContext
 
     /**
      * Searches each delegate in order and returns the first bundle that contains at least
-     * one resource entry. Returns an empty bundle from the first delegate when none match.
+     * one resource entry. Like [read], an exception from one delegate is logged (warn) and the
+     * next delegate is tried. Returns an empty searchset bundle when no delegate matches or
+     * every delegate fails. Delegates must not change [searchParameters] (see
+     * [IgStandardRepository.search]); null is passed through.
      */
+    @Suppress("UNCHECKED_CAST")
     override fun <B : IBaseBundle, T : IBaseResource> search(
         bundleType: Class<B>,
         resourceType: Class<T>,
-        searchParameters: Multimap<String, List<IQueryParameterType>>,
+        searchParameters: Multimap<String, List<IQueryParameterType>>?,
         headers: Map<String, String>?,
     ): B {
-        for (delegate in delegates) {
-            val result = delegate.search(bundleType, resourceType, searchParameters, headers)
+        for ((index, delegate) in delegates.withIndex()) {
+            val result =
+                try {
+                    delegate.search(bundleType, resourceType, searchParameters, headers)
+                } catch (e: Exception) {
+                    log.warn(
+                        "Terminology search for {} failed in repository {} ({}); trying the next one",
+                        resourceType.simpleName,
+                        index,
+                        delegate.javaClass.simpleName,
+                        e,
+                    )
+                    continue
+                }
             if (BundleUtil.toListOfResources(fhirContext, result).isNotEmpty()) {
                 return result
             }
         }
-        // No project had a match — return the empty bundle from the first delegate,
-        // or build a minimal empty bundle ourselves if there are no delegates.
-        return delegates.firstOrNull()
-            ?.search(bundleType, resourceType, searchParameters, headers)
-            ?: bundleType.getDeclaredConstructor().newInstance()
+        // No delegate had a match (or every delegate failed). Build the empty bundle directly rather than searching the
+        // first delegate again.
+        return BundleBuilder(fhirContext).apply { setType("searchset") }.bundle as B
     }
 
     /**

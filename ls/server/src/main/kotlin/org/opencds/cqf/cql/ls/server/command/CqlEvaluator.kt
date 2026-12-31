@@ -41,6 +41,8 @@ import org.opencds.cqf.cql.ls.server.manager.registerCommonLibraryProviders
 import org.opencds.cqf.cql.ls.server.provider.ContentServiceModelInfoProvider
 import org.opencds.cqf.cql.ls.server.provider.FederatedLibrarySourceProvider
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.FederatedTerminologyRepo
+import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardConventions
+import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardEncodingBehavior
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardRepository
 import org.opencds.cqf.cql.ls.server.utility.VersionReader
 import org.opencds.cqf.fhir.cql.CqlOptions
@@ -58,6 +60,7 @@ import org.opencds.cqf.fhir.cql.engine.terminology.TerminologySettings.VALUESET_
 import org.opencds.cqf.fhir.utility.repository.ProxyRepository
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
+import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -446,6 +449,113 @@ object CqlEvaluator {
         }
     }
 
+    /**
+     * Builds the terminology repository for one batch. When [terminologyUri] names an existing
+     * directory, an explicit repository rooted there is searched FIRST, ahead of every workspace
+     * delegate, so the client's choice always wins over a workspace project that defines the same
+     * value set URL. The workspace delegates are the fallback. With neither, a [NoOpRepository]
+     * is used. A null or blank [terminologyUri] means no explicit repository.
+     *
+     * The explicit repository is always added, even when the path is inside a workspace project;
+     * the cost is an occasional duplicate scan of the same folder.
+     */
+    internal fun buildTerminologyRepo(
+        fhirContext: FhirContext,
+        terminologyUri: String?,
+        workspaceDelegates: List<IRepository>,
+        explicitRepos: MutableMap<String, IRepository?>,
+    ): IRepository {
+        val explicit: IRepository? =
+            terminologyUri?.takeIf { it.isNotBlank() }?.let { uri ->
+                // containsKey (not getOrPut): a null result must be cached too, or it is recomputed.
+                if (explicitRepos.containsKey(uri)) {
+                    explicitRepos[uri]
+                } else {
+                    createExplicitRepo(fhirContext, uri).also { explicitRepos[uri] = it }
+                }
+            }
+        val delegates = listOfNotNull(explicit) + workspaceDelegates
+        return if (delegates.isEmpty()) {
+            NoOpRepository(fhirContext)
+        } else {
+            FederatedTerminologyRepo(fhirContext, delegates)
+        }
+    }
+
+    /**
+     * Conventions for the explicit terminology folder: an arbitrary folder, not an IG, so no
+     * auto-detection. Flat layouts with [IgStandardConventions.FilenameMode.ID_ONLY] read every
+     * json/xml file under the folder, recursively, whatever its name or subfolder.
+     */
+    private val EXPLICIT_TERMINOLOGY_CONVENTIONS =
+        IgStandardConventions(
+            IgStandardConventions.FhirTypeLayout.FLAT,
+            IgStandardConventions.CategoryLayout.FLAT,
+            IgStandardConventions.CompartmentLayout.FLAT,
+            IgStandardConventions.FilenameMode.ID_ONLY,
+        )
+
+    /**
+     * Creates the repository for an explicit [terminologyUri], or returns null when the URI is
+     * invalid or doesn't name an existing directory. Each of these cases is logged at warn: an
+     * invalid URI, a non-file URI, a path that doesn't exist (including a dangling symbolic
+     * link), or a path that is a regular file.
+     *
+     * Every json/xml file under the folder is parsed (recursively). That is cheap for the folder
+     * clients send (`<project>/input/vocabulary/valueset`), but a URI that points at a whole
+     * `input/` folder parses every resource in the project. This is a terminology repository, so
+     * [IgStandardRepository.skipUnreadableFiles] is on: files that can't be parsed are logged and
+     * skipped. (The patient data repository stays strict.)
+     *
+     * Value sets must be unique within the folder, subfolders included. Two copies of a value set
+     * (e.g. an old copy under `archive/`) behave differently depending on their ids:
+     * - Different ids, same URL: both match, and the evaluation fails with "Multiple ValueSets
+     *   resolved for ...".
+     * - Same id: only one copy is kept, the file nearest the folder, and a warning naming both
+     *   paths is logged (see [IgStandardRepository]). The evaluation does not fail.
+     *
+     * The folder may be a symbolic link: [IgStandardRepository] resolves the folder each scan
+     * starts at. Links to files inside it are read, but symlinked subfolders are not followed.
+     */
+    internal fun createExplicitRepo(
+        fhirContext: FhirContext,
+        terminologyUri: String,
+    ): IRepository? {
+        val uri = Uris.parseOrNull(terminologyUri)
+        if (uri == null) {
+            log.warn("Ignoring terminologyUri '{}': not a valid URI", terminologyUri)
+            return null
+        }
+        val path =
+            try {
+                Paths.get(uri)
+            } catch (e: Exception) {
+                log.warn("Ignoring terminologyUri '{}': not a file path ({})", terminologyUri, e.message)
+                return null
+            }
+        if (!Files.exists(path)) {
+            // Not expected: vscode-cql and cql-mcp check that the folder exists and send null
+            // otherwise. Seeing this means the folder was removed after the client checked, or
+            // another caller sent a bad path.
+            log.warn("Ignoring terminologyUri '{}': {} does not exist", terminologyUri, path)
+            return null
+        }
+        if (!Files.isDirectory(path)) {
+            log.warn("Ignoring terminologyUri '{}': {} is not a directory", terminologyUri, path)
+            return null
+        }
+        // A symlinked folder needs no special handling here: IgStandardRepository resolves the
+        // folder each directory scan starts at.
+        return IgStandardRepository(
+            fhirContext,
+            path,
+            EXPLICIT_TERMINOLOGY_CONVENTIONS,
+            IgStandardEncodingBehavior.DEFAULT,
+            null,
+            skipUnreadableFiles = true,
+        )
+    }
+
     private fun evaluateBatch(
         batch: MutableList<LibraryRequest>,
         fhirContext: FhirContext,
@@ -757,15 +867,11 @@ object CqlEvaluator {
             grouped.getOrPut(key) { mutableListOf() }.add(lib)
         }
 
-        val terminologyRepo: IRepository =
-            run {
-                val inputPaths = libraryResolutionManager.getInputDirectories()
-                if (inputPaths.isEmpty()) {
-                    NoOpRepository(fhirContext)
-                } else {
-                    FederatedTerminologyRepo(fhirContext, inputPaths)
-                }
-            }
+        // Workspace delegates are built once per request and shared by every batch.
+        val workspaceInputPaths = libraryResolutionManager.getInputDirectories()
+        val workspaceDelegates = FederatedTerminologyRepo.createDelegates(fhirContext, workspaceInputPaths)
+        // Explicit (terminologyUri) repositories are built once per distinct URI.
+        val explicitRepos = mutableMapOf<String, IRepository?>()
 
         val libraryCaches = mutableMapOf<String?, ConcurrentHashMap<VersionedIdentifier, CompiledLibrary>>()
         val allDetailed = mutableListOf<DetailedExpressionResult>()
@@ -779,6 +885,14 @@ object CqlEvaluator {
                         buildCqlOptions(request.optionsPath),
                         NpmProcessor(igContext),
                     ).withLibraryCache(sharedLibraryCache)
+                val terminologyUri = batch.first().terminologyUri
+                val terminologyRepo =
+                    buildTerminologyRepo(
+                        fhirContext,
+                        terminologyUri,
+                        workspaceDelegates,
+                        explicitRepos,
+                    )
                 val (results, detailed) =
                     evaluateBatch(
                         batch,
@@ -821,8 +935,13 @@ object CqlEvaluator {
      * subsequent patients in the batch.
      *
      * Across batches, two resources are shared when their discriminating key matches:
-     * - [IgStandardRepository] (terminology): keyed by terminologyUri — the ValueSet
-     *   directory is scanned at most once per unique path for the entire request.
+     * - Terminology repositories: the workspace input-directory repositories are built once
+     *   per request and shared by every batch. A batch whose terminologyUri names an existing
+     *   directory always searches a repository rooted at that path FIRST (built once per
+     *   distinct terminologyUri, with flat conventions, no auto-detection), then falls back to
+     *   the workspace repositories, so the explicit folder's copy of a value set wins. An
+     *   invalid or missing terminologyUri is logged and ignored. With neither, a
+     *   [NoOpRepository] is used.
      * - [EvaluationSettings] (libraryCache): keyed by optionsPath — compiled ELM for
      *   helper libraries (FHIRHelpers, QICore) produced by batch N is reused by batch N+1
      *   without recompilation. Safe because [VersionedIdentifier] includes the library's

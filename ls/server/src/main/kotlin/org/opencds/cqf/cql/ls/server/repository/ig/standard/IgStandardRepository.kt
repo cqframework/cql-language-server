@@ -13,6 +13,7 @@ import ca.uhn.fhir.rest.server.exceptions.ResourceNotFoundException
 import ca.uhn.fhir.rest.server.exceptions.UnclassifiedServerFailureException
 import ca.uhn.fhir.util.BundleBuilder
 import com.google.common.cache.CacheBuilder
+import com.google.common.collect.ArrayListMultimap
 import com.google.common.collect.BiMap
 import com.google.common.collect.ImmutableBiMap
 import com.google.common.collect.ImmutableMap
@@ -29,8 +30,12 @@ import org.slf4j.LoggerFactory
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 
 open class IgStandardRepository : IRepository {
@@ -75,6 +80,15 @@ open class IgStandardRepository : IRepository {
     private val resourceMatcher: ResourceMatcher
     private var operationProvider: IRepositoryOperationProvider?
 
+    /**
+     * When true, a directory scan logs and skips a file it can't read instead of failing (see
+     * [readForScan]). Off by default, so a scan is strict: skipping a bad patient data file could
+     * change a clinical answer (a patient whose only Observation is malformed would get
+     * `exists([Observation])` = false instead of an error). Turn it on only for terminology
+     * repositories, where one bad file in a value set folder shouldn't hide the others.
+     */
+    val skipUnreadableFiles: Boolean
+
     private val resourceCache =
         CacheBuilder.newBuilder()
             .concurrencyLevel(10)
@@ -92,16 +106,29 @@ open class IgStandardRepository : IRepository {
 
     /**
      * Creates a new IgRepository with auto-detected conventions and default encoding behavior.
+     * See [skipUnreadableFiles] (default false: scans are strict). [JvmOverloads] keeps the
+     * two-argument JVM constructor for code compiled against earlier versions.
      */
-    constructor(fhirContext: FhirContext, root: Path) :
-        this(fhirContext, root, IgStandardConventions.autoDetect(root), IgStandardEncodingBehavior.DEFAULT, null)
+    @JvmOverloads
+    constructor(fhirContext: FhirContext, root: Path, skipUnreadableFiles: Boolean = false) :
+        this(
+            fhirContext,
+            root,
+            IgStandardConventions.autoDetect(root),
+            IgStandardEncodingBehavior.DEFAULT,
+            null,
+            skipUnreadableFiles,
+        )
 
+    /** See [skipUnreadableFiles] (default false: scans are strict). [JvmOverloads]: as above. */
+    @JvmOverloads
     constructor(
         fhirContext: FhirContext,
         root: Path,
         conventions: IgStandardConventions,
         encodingBehavior: IgStandardEncodingBehavior,
         operationProvider: IRepositoryOperationProvider?,
+        skipUnreadableFiles: Boolean = false,
     ) {
         this.fhirContext = requireNotNull(fhirContext) { "fhirContext cannot be null" }
         this.root = requireNotNull(root) { "root cannot be null" }
@@ -109,6 +136,7 @@ open class IgStandardRepository : IRepository {
         this.encodingBehavior = requireNotNull(encodingBehavior) { "encodingBehavior is required" }
         this.resourceMatcher = Repositories.getResourceMatcher(this.fhirContext)
         this.operationProvider = operationProvider
+        this.skipUnreadableFiles = skipUnreadableFiles
     }
 
     fun setOperationProvider(operationProvider: IRepositoryOperationProvider) {
@@ -295,6 +323,67 @@ open class IgStandardRepository : IRepository {
         return path.fileName.toString().lowercase().startsWith(prefix.lowercase() + "-")
     }
 
+    /**
+     * Reads one file during a directory scan.
+     *
+     * By default ([skipUnreadableFiles] false) the scan is strict: an exception while reading
+     * the file propagates and fails the whole scan, as it did before #184 (except that
+     * directories are now skipped). This is what the patient data repository uses.
+     *
+     * With [skipUnreadableFiles] true (terminology repositories only), any [Exception] while
+     * reading the file is logged and the file is skipped, so one bad file doesn't fail the whole
+     * scan. Examples: a `package.json` or a half-edited resource, or a Library whose CQL
+     * attachment path is invalid (`InvalidPathException` from `IgStandardCqlContent.loadCqlContent`).
+     * [Error]s are not caught, on purpose: for example a `.rdf` file throws
+     * `NoClassDefFoundError` because Jena isn't on the classpath (#187), and that still fails
+     * the scan.
+     *
+     * In both modes, directories are filtered out before this is called, and reading a single
+     * resource with [read] still throws. Unreadable subfolders encountered during traversal are
+     * handled the same way in [collectResourceFiles]: skipped with a warning when
+     * [skipUnreadableFiles] is true, or propagated otherwise.
+     */
+    private fun readForScan(path: Path): IBaseResource? {
+        if (!skipUnreadableFiles) return cachedReadResource(path)
+        return try {
+            cachedReadResource(path)
+        } catch (e: Exception) {
+            log.warn("Skipping unreadable file during directory scan: {} ({})", path, e.message)
+            null
+        }
+    }
+
+    /**
+     * Order used to pick the copy kept when two files in one scan have the same resource id:
+     * the file nearest the scan folder (fewest path segments) first, then the first path in
+     * string order. This makes the winner independent of the parallel scan order.
+     */
+    private val duplicateIdOrder: Comparator<IBaseResource> =
+        compareBy<IBaseResource>(
+            { (it.getUserData(SOURCE_PATH_TAG) as? Path)?.nameCount ?: Int.MAX_VALUE },
+            { (it.getUserData(SOURCE_PATH_TAG) as? Path)?.toString() ?: "" },
+        )
+
+    /**
+     * Scans the folder for [resourceClass] and returns its resources keyed by id.
+     *
+     * Two files with the same resource id (e.g. `vs.json` and an old copy in `archive/vs.json`)
+     * can't both be kept. The scan logs a warning naming the id and both paths, and keeps the
+     * file chosen by [duplicateIdOrder] (the one nearest the scan folder). This applies in both
+     * modes; it is a warning, not an error.
+     *
+     * Symbolic links: the folder the scan starts at (the root, a category folder or a per-type
+     * folder, depending on the layout) may be a link; if [Files.isSymbolicLink] is true it is
+     * resolved with [Path.toRealPath] before walking, because `Files.walkFileTree` without
+     * FOLLOW_LINKS yields only the link itself for a linked start folder. Each file found is
+     * mapped back under the folder as given, so [SOURCE_PATH_TAG], log messages and the resource
+     * cache use the same paths as [read] and [update]. Links to files inside the folder are read;
+     * links to folders inside it are not followed (no FOLLOW_LINKS, so no loops). A dangling link
+     * behaves like a missing folder.
+     *
+     * Unreadable subfolders: with [skipUnreadableFiles] true, traversal logs a warning and
+     * continues past unreadable entries; otherwise the [IOException] fails the scan as a 500 error.
+     */
     @Suppress("UNCHECKED_CAST")
     protected open fun <T : IBaseResource> readDirectoryForResourceType(
         resourceClass: Class<T>,
@@ -304,6 +393,7 @@ open class IgStandardRepository : IRepository {
         typeResourceCache[cacheKey]?.let { return it as Map<IIdType, T> }
 
         val path = directoryForResource(resourceClass, igRepositoryCompartment)
+        // exists() follows links, so a dangling link is treated like a missing folder.
         if (!path.toFile().exists()) return emptyMap()
 
         val resources = ConcurrentHashMap<IIdType, T>()
@@ -314,31 +404,112 @@ open class IgStandardRepository : IRepository {
             }
 
         try {
-            Files.walk(path).use { paths ->
-                paths.filter(resourceFileFilter)
-                    .parallel()
-                    .map { cachedReadResource(it) }
-                    .filter { it != null }
-                    .map { it!! }
-                    .forEach { r ->
-                        if (r.fhirType() != resourceClass.simpleName) return@forEach
-                        if (!r.idElement.hasIdPart()) {
-                            log.warn(
-                                "Skipping {} resource with no id at path: {}",
-                                r.fhirType(),
-                                r.getUserData(SOURCE_PATH_TAG),
-                            )
-                            return@forEach
-                        }
-                        resources[r.idElement.toUnqualifiedVersionless()] = resourceClass.cast(r)
+            val realPath =
+                try {
+                    if (Files.isSymbolicLink(path)) path.toRealPath() else path
+                } catch (e: NoSuchFileException) {
+                    // Removed (or the link target removed) since the exists() check: same as missing.
+                    return emptyMap()
+                }
+            val files = collectResourceFiles(path, realPath, resourceFileFilter) ?: return emptyMap()
+            files.parallelStream()
+                .map { readForScan(it) }
+                .filter { it != null }
+                .map { it!! }
+                .forEach { r ->
+                    if (r.fhirType() != resourceClass.simpleName) return@forEach
+                    if (!r.idElement.hasIdPart()) {
+                        log.warn(
+                            "Skipping {} resource with no id at path: {}",
+                            r.fhirType(),
+                            r.getUserData(SOURCE_PATH_TAG),
+                        )
+                        return@forEach
                     }
-            }
+                    val id = r.idElement.toUnqualifiedVersionless()
+                    val candidate = resourceClass.cast(r)
+                    // compute is atomic per key, so concurrent duplicates are always seen.
+                    var kept: T? = null
+                    var ignored: T? = null
+                    resources.compute(id) { _, existing ->
+                        if (existing == null) {
+                            candidate
+                        } else {
+                            val keepExisting = duplicateIdOrder.compare(existing, candidate) <= 0
+                            kept = if (keepExisting) existing else candidate
+                            ignored = if (keepExisting) candidate else existing
+                            kept
+                        }
+                    }
+                    ignored?.let { loser ->
+                        log.warn(
+                            "Duplicate resource id {} in directory scan: keeping {}, ignoring {}",
+                            id.value,
+                            kept?.getUserData(SOURCE_PATH_TAG),
+                            loser.getUserData(SOURCE_PATH_TAG),
+                        )
+                    }
+                }
         } catch (e: IOException) {
             throw UnclassifiedServerFailureException(500, "Unable to read resources from path: $path")
         }
 
         typeResourceCache[cacheKey] = resources
         return resources
+    }
+
+    private fun collectResourceFiles(
+        path: Path,
+        realPath: Path,
+        resourceFileFilter: (Path) -> Boolean,
+    ): List<Path>? {
+        val collected = mutableListOf<Path>()
+        var rootMissing = false
+
+        fun mapBack(file: Path): Path = if (realPath == path) file else path.resolve(realPath.relativize(file))
+
+        fun handleScanError(
+            file: Path,
+            exc: IOException,
+        ): FileVisitResult {
+            // Removed (or the link target removed) since the exists() check: same as missing.
+            if (exc is NoSuchFileException && file == realPath) {
+                rootMissing = true
+                return FileVisitResult.TERMINATE
+            }
+            if (!skipUnreadableFiles) throw exc
+            log.warn("Skipping unreadable path during directory scan: {} ({})", mapBack(file), exc.message)
+            return FileVisitResult.CONTINUE
+        }
+
+        Files.walkFileTree(
+            realPath,
+            object : SimpleFileVisitor<Path>() {
+                override fun visitFile(
+                    file: Path,
+                    attrs: BasicFileAttributes,
+                ): FileVisitResult {
+                    val mapped = mapBack(file)
+                    // Check isRegularFile(mapped) rather than attrs.isRegularFile so symlinked
+                    // files are still read while symlinked subfolders remain unfollowed.
+                    if (Files.isRegularFile(mapped) && resourceFileFilter(mapped)) {
+                        collected.add(mapped)
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(
+                    file: Path,
+                    exc: IOException,
+                ): FileVisitResult = handleScanError(file, exc)
+
+                override fun postVisitDirectory(
+                    dir: Path,
+                    exc: IOException?,
+                ): FileVisitResult = if (exc != null) handleScanError(dir, exc) else FileVisitResult.CONTINUE
+            },
+        )
+        return if (rootMissing) null else collected
     }
 
     override fun fhirContext(): FhirContext = fhirContext
@@ -502,16 +673,19 @@ open class IgStandardRepository : IRepository {
             return builder.bundle as B
         }
 
+        // Work on a copy so the caller's multimap is never changed (a federated search passes the
+        // same multimap to several repositories, and the caller's may be unmodifiable).
+        val remainingParameters = ArrayListMultimap.create(searchParameters)
         val candidates: Collection<T>
-        if (searchParameters.containsKey("_id")) {
-            candidates = getIdCandidates(searchParameters["_id"], resourceIdMap, resourceType)
-            searchParameters.removeAll("_id")
+        if (remainingParameters.containsKey("_id")) {
+            candidates = getIdCandidates(remainingParameters["_id"], resourceIdMap, resourceType)
+            remainingParameters.removeAll("_id")
         } else {
             candidates = resourceIdMap.values
         }
 
         for (resource in candidates) {
-            if (allParametersMatch(searchParameters, resource)) {
+            if (allParametersMatch(remainingParameters, resource)) {
                 builder.addCollectionEntry(resource)
             }
         }
