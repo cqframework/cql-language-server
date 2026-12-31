@@ -2,6 +2,11 @@
 
 
 
+## v5.3.0 (unreleased)
+
+* Fix library resolution hanging when the CQL folder tree contains symlink loops (#190)
+
+
 ## v5.2.0
 
 Date: 2026-12-16
