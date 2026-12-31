@@ -15,8 +15,11 @@ import org.slf4j.LoggerFactory
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.URI
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
 import java.nio.file.Paths
 
 class FileContentService(
@@ -63,6 +66,10 @@ class FileContentService(
          * At each depth level, returns the newest compatible file among all candidates at
          * that level, preferring exact version matches (by [Version.compareTo]) over
          * patch-compatible ones.
+         *
+         * Each folder is searched once, at the shallowest level it is reached: a folder whose
+         * real path was already queued (through a symbolic link) is skipped, as is a folder whose
+         * real path can't be resolved. See [VisitedFolders].
          */
         private fun bfsSingle(
             root: File,
@@ -71,6 +78,8 @@ class FileContentService(
         ): File? {
             if (!root.exists() || !root.isDirectory) return null
             val requestedVersion = version?.let { tryParseVersion(it) }
+            val visited = VisitedFolders()
+            if (!visited.firstVisit(root)) return null
             var currentLevel = listOf(root)
 
             while (currentLevel.isNotEmpty()) {
@@ -81,7 +90,7 @@ class FileContentService(
                 for (dir in currentLevel) {
                     for (file in (dir.listFiles() ?: emptyArray())) {
                         if (file.isDirectory) {
-                            nextLevel.add(file)
+                            if (visited.firstVisit(file)) nextLevel.add(file)
                             continue
                         }
                         if (!file.isFile || !file.name.endsWith(".cql")) continue
@@ -108,6 +117,47 @@ class FileContentService(
                 currentLevel = nextLevel
             }
             return null
+        }
+
+        /**
+         * The folders one breadth-first search has already queued, keyed by real path, so that
+         * a symbolic link back up the tree doesn't send the search round the same folders again
+         * (#190). Without it, one loop link repeats the tree until the OS rejects the path for
+         * having too many links in it, and two loop links in one folder double the work every
+         * two levels.
+         *
+         * Keys come from [Path.toRealPath], which resolves symbolic links on every platform,
+         * gives one spelling per folder (actual case and long names on Windows, `/private/var`
+         * for `/var` on macOS), and throws when the folder can't be resolved. Every key is a
+         * real path, so keys are only ever compared with other real paths.
+         * [File.getCanonicalFile] was not used: it does not reliably resolve symbolic links on
+         * Windows, and it returns a path rather than failing for a link it can't resolve.
+         *
+         * Callers mark a folder when they first find it and queue it only if it was new. The
+         * first occurrence of each folder in breadth-first order is kept, which is the one the
+         * search would have reached first anyway, so results for trees without loops are
+         * unchanged, including which file wins at a level and the path returned for it.
+         * A search creates its own instance; instances are not thread-safe.
+         */
+        private class VisitedFolders {
+            private val realPaths = HashSet<Path>()
+
+            /**
+             * Returns true, and records [dir], the first time its real path is seen. Returns
+             * false if it was seen before, or if its real path can't be resolved (for example
+             * a permission error, or a link removed during the search); the caller skips it.
+             */
+            fun firstVisit(dir: File): Boolean {
+                val realPath =
+                    try {
+                        dir.toPath().toRealPath()
+                    } catch (e: Exception) {
+                        if (e !is IOException && e !is InvalidPathException && e !is SecurityException) throw e
+                        log.debug("Skipping folder {}: cannot resolve its real path: {}", dir, e.toString())
+                        return false
+                    }
+                return realPaths.add(realPath)
+            }
         }
 
         private fun tryParseVersion(version: String): Version? =
@@ -300,6 +350,10 @@ class FileContentService(
      * Returns the first (shallowest) file whose name matches `{name}-{version}.cql`.
      * Also handles non-parseable version strings (e.g. "0.1.000-cibuild") via string comparison.
      * Returns null if [version] is null (no version to match exactly).
+     *
+     * Each folder is searched once, at the shallowest level it is reached: a folder whose real
+     * path was already queued (through a symbolic link) is skipped, as is a folder whose real
+     * path can't be resolved. See [VisitedFolders].
      */
     private fun bfsExact(
         root: File,
@@ -309,6 +363,8 @@ class FileContentService(
         if (version == null) return null
         if (!root.exists() || !root.isDirectory) return null
         val requestedVersion = tryParseVersion(version)
+        val visited = VisitedFolders()
+        if (!visited.firstVisit(root)) return null
         var currentLevel = listOf(root)
 
         while (currentLevel.isNotEmpty()) {
@@ -316,7 +372,7 @@ class FileContentService(
             for (dir in currentLevel) {
                 for (file in (dir.listFiles() ?: emptyArray())) {
                     if (file.isDirectory) {
-                        nextLevel.add(file)
+                        if (visited.firstVisit(file)) nextLevel.add(file)
                         continue
                     }
                     if (!file.isFile || !file.name.endsWith(".cql")) continue
@@ -347,6 +403,10 @@ class FileContentService(
      * BFS within [root] looking for a compatible or any-version match.
      * At each depth level, returns the newest compatible file among candidates at that level.
      * STRICT mode never returns a match from this method (all candidates are rejected).
+     *
+     * Each folder is searched once, at the shallowest level it is reached: a folder whose real
+     * path was already queued (through a symbolic link) is skipped, as is a folder whose real
+     * path can't be resolved. See [VisitedFolders].
      */
     private fun bfsCompatible(
         root: File,
@@ -356,6 +416,8 @@ class FileContentService(
     ): File? {
         if (!root.exists() || !root.isDirectory) return null
         val requestedVersion = version?.let { tryParseVersion(it) }
+        val visited = VisitedFolders()
+        if (!visited.firstVisit(root)) return null
         var currentLevel = listOf(root)
 
         while (currentLevel.isNotEmpty()) {
@@ -366,7 +428,7 @@ class FileContentService(
             for (dir in currentLevel) {
                 for (file in (dir.listFiles() ?: emptyArray())) {
                     if (file.isDirectory) {
-                        nextLevel.add(file)
+                        if (visited.firstVisit(file)) nextLevel.add(file)
                         continue
                     }
                     if (!file.isFile || !file.name.endsWith(".cql")) continue

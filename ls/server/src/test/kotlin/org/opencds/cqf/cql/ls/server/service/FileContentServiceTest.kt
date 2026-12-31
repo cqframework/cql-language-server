@@ -6,16 +6,25 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
 import org.opencds.cqf.cql.ls.server.manager.JsonLibraryResolutionConfigProvider
 import org.opencds.cqf.cql.ls.server.manager.LibraryResolutionConfig
 import org.opencds.cqf.cql.ls.server.manager.LibraryResolutionConfigProvider
 import org.opencds.cqf.cql.ls.server.manager.LibraryResolutionManager
+import org.opencds.cqf.cql.ls.server.manager.LibraryResolutionMode
 import java.io.File
 import java.net.URI
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 
 class FileContentServiceTest {
     @TempDir
@@ -543,5 +552,150 @@ class FileContentServiceTest {
         val result = svc.locate(measureFile.toURI(), id("FHIRHelpers"))
 
         assertTrue(result.isNotEmpty(), "FHIRHelpers must be found when drive-letter case is consistent")
+    }
+
+    // ── Symlink loops (#190) ───────────────────────────────────────────────────
+    // File.isDirectory follows symbolic links, so a link that points back up the
+    // tree used to be searched again on every level. Each scenario runs against all
+    // three breadth-first searches, through their entry points:
+    //   SINGLE     searchFolder (the root has no exact-name file)   → bfsSingle
+    //   EXACT      locate with a version, STRICT mode (no pass 2)   → bfsExact only
+    //   COMPATIBLE locate without a version (pass 1 is skipped)     → bfsCompatible only
+    // The workspace folder is the search root, so tier 2 (<root>/input/cql) doesn't
+    // exist and adds nothing. Link targets are absolute, so Windows creates directory
+    // links for folder targets.
+
+    enum class Search { SINGLE, EXACT, COMPATIBLE }
+
+    private val strictConfigProvider =
+        object : LibraryResolutionConfigProvider {
+            override fun getConfig(root: URI) = LibraryResolutionConfig(mode = LibraryResolutionMode.STRICT)
+        }
+
+    /** Runs [search] for library [name] (version 1.0.0 where the search takes one) under [root]. */
+    private fun find(
+        search: Search,
+        root: File,
+        name: String,
+    ): Set<URI> =
+        when (search) {
+            Search.SINGLE ->
+                setOfNotNull(FileContentService.searchFolder(root.toURI(), id(name, "1.0.0"))?.toURI())
+            Search.EXACT ->
+                FileContentService(listOf(folder(root)), strictConfigProvider, manager(root))
+                    .locate(root.toURI(), id(name, "1.0.0"))
+            Search.COMPATIBLE -> svc(root).locate(root.toURI(), id(name))
+        }
+
+    /**
+     * Creates the symbolic link [link] pointing at [target], or aborts the test where
+     * links can't be created here: symbolic links not supported, or Windows without the
+     * privilege (no Developer Mode, not elevated). Any other failure, such as a link
+     * that already exists, is a fixture mistake and fails the test.
+     */
+    private fun symlinkOrSkip(
+        link: File,
+        target: File,
+    ) {
+        Files.createDirectories(link.toPath().parent)
+        try {
+            Files.createSymbolicLink(link.toPath(), target.toPath())
+        } catch (e: UnsupportedOperationException) {
+            abort<Unit>("symbolic links are not supported here: ${e.message}")
+        } catch (e: FileAlreadyExistsException) {
+            throw e
+        } catch (e: FileSystemException) {
+            // ERROR_PRIVILEGE_NOT_HELD: "A required privilege is not held by the client."
+            val privilegeProblem = OS.WINDOWS.isCurrentOs && e.reason?.contains("privilege", ignoreCase = true) == true
+            if (!privilegeProblem) throw e
+            abort<Unit>("cannot create symbolic links without the privilege: ${e.message}")
+        } catch (e: SecurityException) {
+            abort<Unit>("cannot create symbolic links here: ${e.message}")
+        }
+    }
+
+    /** A search root folder, `<tempDir>/project`, holding one non-matching library. */
+    private fun projectRoot(): File =
+        File(tempDir, "project").also {
+            it.mkdirs()
+            File(it, "Other-1.0.0.cql").createNewFile()
+        }
+
+    @ParameterizedTest
+    @EnumSource(Search::class)
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun search_twoLoopLinksInOneFolder_noMatch_returnsNotFound(search: Search) {
+        // project/a/up1 -> project and project/a/up2 -> project: without a visited set
+        // the number of folders doubles every two levels.
+        val root = projectRoot()
+        val a = File(root, "a").also { it.mkdirs() }
+        symlinkOrSkip(File(a, "up1"), root)
+        symlinkOrSkip(File(a, "up2"), root)
+
+        assertEquals(emptySet<URI>(), find(search, root, "Missing"))
+    }
+
+    @ParameterizedTest
+    @EnumSource(Search::class)
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun search_oneLoopLink_noMatch_returnsNotFound(search: Search) {
+        val root = projectRoot()
+        val a = File(root, "a").also { it.mkdirs() }
+        symlinkOrSkip(File(a, "up"), root)
+
+        assertEquals(emptySet<URI>(), find(search, root, "Missing"))
+    }
+
+    @ParameterizedTest
+    @EnumSource(Search::class)
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun search_matchInsideNonLoopSymlinkedFolder_isFoundThroughTheLink(search: Search) {
+        // The real folder is outside the search root, so the link is the only way in.
+        val root = projectRoot()
+        val real = File(tempDir, "elsewhere/shared").also { it.mkdirs() }
+        File(real, "Lib-1.0.0.cql").createNewFile()
+        symlinkOrSkip(File(root, "linked"), real)
+
+        assertEquals(setOf(File(root, "linked/Lib-1.0.0.cql").toURI()), find(search, root, "Lib"))
+    }
+
+    @ParameterizedTest
+    @EnumSource(Search::class)
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun search_matchReachableDirectlyAndThroughLoop_isFoundOnceAtTheDirectPath(search: Search) {
+        // project/a/Lib-1.0.0.cql is also project/a/up/a/Lib-1.0.0.cql, two levels deeper.
+        val root = projectRoot()
+        val a = File(root, "a").also { it.mkdirs() }
+        val direct = File(a, "Lib-1.0.0.cql").also { it.createNewFile() }
+        symlinkOrSkip(File(a, "up"), root)
+
+        assertEquals(setOf(direct.toURI()), find(search, root, "Lib"))
+    }
+
+    @ParameterizedTest
+    @EnumSource(Search::class)
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun search_folderReachedDirectlyAndThroughDeeperNonLoopLink_directPathWins(search: Search) {
+        // No loop: project/b/link -> project/a. The library is project/a/sub/Lib-1.0.0.cql
+        // (level 2) and also project/b/link/sub/Lib-1.0.0.cql (level 3). The visited set skips
+        // the second route to project/a, which must not change the result.
+        val root = projectRoot()
+        val sub = File(root, "a/sub").also { it.mkdirs() }
+        val direct = File(sub, "Lib-1.0.0.cql").also { it.createNewFile() }
+        symlinkOrSkip(File(root, "b/link"), File(root, "a"))
+
+        assertEquals(setOf(direct.toURI()), find(search, root, "Lib"))
+    }
+
+    @ParameterizedTest
+    @EnumSource(Search::class)
+    @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    fun search_danglingLinkBesideMatch_doesNotStopTheSearch(search: Search) {
+        val root = projectRoot()
+        symlinkOrSkip(File(root, "dangling"), File(tempDir, "does-not-exist"))
+        val sub = File(root, "sub").also { it.mkdirs() }
+        val lib = File(sub, "Lib-1.0.0.cql").also { it.createNewFile() }
+
+        assertEquals(setOf(lib.toURI()), find(search, root, "Lib"))
     }
 }
