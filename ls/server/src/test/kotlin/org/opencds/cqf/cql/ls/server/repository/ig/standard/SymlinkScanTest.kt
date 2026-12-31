@@ -11,15 +11,21 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.mockito.Mockito.mock
 import org.opencds.cqf.cql.ls.server.utility.symlinkOrSkip
 import org.opencds.cqf.fhir.utility.search.Searches
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
+import java.nio.file.FileSystem
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.spi.FileSystemProvider
 
 /**
- * Directory scans when a folder is a symbolic link. `Files.walk` (without FOLLOW_LINKS) yields only
- * the link itself when the folder it starts at is a link, so the scan found nothing. A link higher
- * up the path (a parent of the start folder) was always fine, because the OS resolves it.
+ * Directory scans when a folder is a symbolic link. `Files.walkFileTree` (without FOLLOW_LINKS)
+ * yields only the link itself when the folder it starts at is a link, so the scan found nothing.
+ * A link higher up the path (a parent of the start folder) was always fine, because the OS
+ * resolves it.
  *
  * The scan's start folder is now resolved; folders reached by the walk are still not followed when
  * they are links. All fixtures are written to @TempDir at runtime.
@@ -137,6 +143,72 @@ class SymlinkScanTest {
         symlinkOrSkip(root.resolve("vocabulary"), elsewhere)
 
         assertEquals(setOf("vs1"), idsOf(IgStandardRepository(fhirContext, root), ValueSet::class.java))
+    }
+
+    @Test
+    fun `a non-symlink directory is scanned without calling toRealPath`() {
+        val real = tempDir.resolve("normal")
+        write(real.resolve("p1.json"), patient("p1"))
+        val proxyPath = pathRejectingToRealPath(real)
+
+        val repo =
+            object : IgStandardRepository(fhirContext, real) {
+                override fun <T : IBaseResource> directoryForResource(
+                    resourceType: Class<T>,
+                    igRepositoryCompartment: IgStandardRepositoryCompartment,
+                ): Path = proxyPath
+            }
+
+        assertEquals(setOf("p1"), idsOf(repo, Patient::class.java))
+    }
+
+    private fun pathRejectingToRealPath(delegate: Path): Path {
+        val realFs = delegate.fileSystem
+        val realProvider = realFs.provider()
+        lateinit var proxyPath: Path
+
+        fun unwrap(arg: Any?): Any? = if (arg === proxyPath) delegate else arg
+
+        fun invokeUnwrapping(
+            target: Any,
+            method: java.lang.reflect.Method,
+            args: Array<out Any?>?,
+        ): Any? {
+            val unwrapped = args?.map(::unwrap)?.toTypedArray() ?: emptyArray()
+            return try {
+                method.invoke(target, *unwrapped)
+            } catch (e: InvocationTargetException) {
+                throw e.cause ?: e
+            }
+        }
+
+        val provider =
+            mock(FileSystemProvider::class.java) { invocation ->
+                invokeUnwrapping(realProvider, invocation.method, invocation.rawArguments)
+            }
+        val fs =
+            mock(FileSystem::class.java) { invocation ->
+                if (invocation.method.name == "provider") {
+                    provider
+                } else {
+                    invokeUnwrapping(realFs, invocation.method, invocation.rawArguments)
+                }
+            }
+        proxyPath =
+            Proxy.newProxyInstance(
+                Path::class.java.classLoader,
+                arrayOf(Path::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "toRealPath" -> throw UnsupportedOperationException("toRealPath() must not be called for a non-symlink directory")
+                    "getFileSystem" -> fs
+                    "equals" -> args?.get(0) === proxyPath || delegate == args?.get(0)
+                    "hashCode" -> delegate.hashCode()
+                    "toString" -> delegate.toString()
+                    else -> invokeUnwrapping(delegate, method, args)
+                }
+            } as Path
+        return proxyPath
     }
 
     // -----------------------------------------------------------------------

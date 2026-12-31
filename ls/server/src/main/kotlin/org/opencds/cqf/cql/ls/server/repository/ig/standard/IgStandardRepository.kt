@@ -30,9 +30,12 @@ import org.slf4j.LoggerFactory
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 
 open class IgStandardRepository : IRepository {
@@ -336,7 +339,9 @@ open class IgStandardRepository : IRepository {
      * the scan.
      *
      * In both modes, directories are filtered out before this is called, and reading a single
-     * resource with [read] still throws.
+     * resource with [read] still throws. Unreadable subfolders encountered during traversal are
+     * handled the same way in [collectResourceFiles]: skipped with a warning when
+     * [skipUnreadableFiles] is true, or propagated otherwise.
      */
     private fun readForScan(path: Path): IBaseResource? {
         if (!skipUnreadableFiles) return cachedReadResource(path)
@@ -368,12 +373,16 @@ open class IgStandardRepository : IRepository {
      * modes; it is a warning, not an error.
      *
      * Symbolic links: the folder the scan starts at (the root, a category folder or a per-type
-     * folder, depending on the layout) may be a link; it is resolved with [Path.toRealPath]
-     * before walking, because `Files.walk` without FOLLOW_LINKS yields only the link itself for
-     * a linked start folder. Each file found is mapped back under the folder as given, so
-     * [SOURCE_PATH_TAG], log messages and the resource cache use the same paths as [read] and
-     * [update]. Links to files inside the folder are read; links to folders inside it are not
-     * followed (no FOLLOW_LINKS, so no loops). A dangling link behaves like a missing folder.
+     * folder, depending on the layout) may be a link; if [Files.isSymbolicLink] is true it is
+     * resolved with [Path.toRealPath] before walking, because `Files.walkFileTree` without
+     * FOLLOW_LINKS yields only the link itself for a linked start folder. Each file found is
+     * mapped back under the folder as given, so [SOURCE_PATH_TAG], log messages and the resource
+     * cache use the same paths as [read] and [update]. Links to files inside the folder are read;
+     * links to folders inside it are not followed (no FOLLOW_LINKS, so no loops). A dangling link
+     * behaves like a missing folder.
+     *
+     * Unreadable subfolders: with [skipUnreadableFiles] true, traversal logs a warning and
+     * continues past unreadable entries; otherwise the [IOException] fails the scan as a 500 error.
      */
     @Suppress("UNCHECKED_CAST")
     protected open fun <T : IBaseResource> readDirectoryForResourceType(
@@ -397,59 +406,110 @@ open class IgStandardRepository : IRepository {
         try {
             val realPath =
                 try {
-                    path.toRealPath()
+                    if (Files.isSymbolicLink(path)) path.toRealPath() else path
                 } catch (e: NoSuchFileException) {
                     // Removed (or the link target removed) since the exists() check: same as missing.
                     return emptyMap()
                 }
-            Files.walk(realPath).use { paths ->
-                paths.map { if (realPath == path) it else path.resolve(realPath.relativize(it)) }
-                    .filter { Files.isRegularFile(it) && resourceFileFilter(it) }
-                    .parallel()
-                    .map { readForScan(it) }
-                    .filter { it != null }
-                    .map { it!! }
-                    .forEach { r ->
-                        if (r.fhirType() != resourceClass.simpleName) return@forEach
-                        if (!r.idElement.hasIdPart()) {
-                            log.warn(
-                                "Skipping {} resource with no id at path: {}",
-                                r.fhirType(),
-                                r.getUserData(SOURCE_PATH_TAG),
-                            )
-                            return@forEach
-                        }
-                        val id = r.idElement.toUnqualifiedVersionless()
-                        val candidate = resourceClass.cast(r)
-                        // compute is atomic per key, so concurrent duplicates are always seen.
-                        var kept: T? = null
-                        var ignored: T? = null
-                        resources.compute(id) { _, existing ->
-                            if (existing == null) {
-                                candidate
-                            } else {
-                                val keepExisting = duplicateIdOrder.compare(existing, candidate) <= 0
-                                kept = if (keepExisting) existing else candidate
-                                ignored = if (keepExisting) candidate else existing
-                                kept
-                            }
-                        }
-                        ignored?.let { loser ->
-                            log.warn(
-                                "Duplicate resource id {} in directory scan: keeping {}, ignoring {}",
-                                id.value,
-                                kept?.getUserData(SOURCE_PATH_TAG),
-                                loser.getUserData(SOURCE_PATH_TAG),
-                            )
+            val files = collectResourceFiles(path, realPath, resourceFileFilter) ?: return emptyMap()
+            files.parallelStream()
+                .map { readForScan(it) }
+                .filter { it != null }
+                .map { it!! }
+                .forEach { r ->
+                    if (r.fhirType() != resourceClass.simpleName) return@forEach
+                    if (!r.idElement.hasIdPart()) {
+                        log.warn(
+                            "Skipping {} resource with no id at path: {}",
+                            r.fhirType(),
+                            r.getUserData(SOURCE_PATH_TAG),
+                        )
+                        return@forEach
+                    }
+                    val id = r.idElement.toUnqualifiedVersionless()
+                    val candidate = resourceClass.cast(r)
+                    // compute is atomic per key, so concurrent duplicates are always seen.
+                    var kept: T? = null
+                    var ignored: T? = null
+                    resources.compute(id) { _, existing ->
+                        if (existing == null) {
+                            candidate
+                        } else {
+                            val keepExisting = duplicateIdOrder.compare(existing, candidate) <= 0
+                            kept = if (keepExisting) existing else candidate
+                            ignored = if (keepExisting) candidate else existing
+                            kept
                         }
                     }
-            }
+                    ignored?.let { loser ->
+                        log.warn(
+                            "Duplicate resource id {} in directory scan: keeping {}, ignoring {}",
+                            id.value,
+                            kept?.getUserData(SOURCE_PATH_TAG),
+                            loser.getUserData(SOURCE_PATH_TAG),
+                        )
+                    }
+                }
         } catch (e: IOException) {
             throw UnclassifiedServerFailureException(500, "Unable to read resources from path: $path")
         }
 
         typeResourceCache[cacheKey] = resources
         return resources
+    }
+
+    private fun collectResourceFiles(
+        path: Path,
+        realPath: Path,
+        resourceFileFilter: (Path) -> Boolean,
+    ): List<Path>? {
+        val collected = mutableListOf<Path>()
+        var rootMissing = false
+
+        fun mapBack(file: Path): Path = if (realPath == path) file else path.resolve(realPath.relativize(file))
+
+        fun handleScanError(
+            file: Path,
+            exc: IOException,
+        ): FileVisitResult {
+            // Removed (or the link target removed) since the exists() check: same as missing.
+            if (exc is NoSuchFileException && file == realPath) {
+                rootMissing = true
+                return FileVisitResult.TERMINATE
+            }
+            if (!skipUnreadableFiles) throw exc
+            log.warn("Skipping unreadable path during directory scan: {} ({})", mapBack(file), exc.message)
+            return FileVisitResult.CONTINUE
+        }
+
+        Files.walkFileTree(
+            realPath,
+            object : SimpleFileVisitor<Path>() {
+                override fun visitFile(
+                    file: Path,
+                    attrs: BasicFileAttributes,
+                ): FileVisitResult {
+                    val mapped = mapBack(file)
+                    // Check isRegularFile(mapped) rather than attrs.isRegularFile so symlinked
+                    // files are still read while symlinked subfolders remain unfollowed.
+                    if (Files.isRegularFile(mapped) && resourceFileFilter(mapped)) {
+                        collected.add(mapped)
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(
+                    file: Path,
+                    exc: IOException,
+                ): FileVisitResult = handleScanError(file, exc)
+
+                override fun postVisitDirectory(
+                    dir: Path,
+                    exc: IOException?,
+                ): FileVisitResult = if (exc != null) handleScanError(dir, exc) else FileVisitResult.CONTINUE
+            },
+        )
+        return if (rootMissing) null else collected
     }
 
     override fun fhirContext(): FhirContext = fhirContext
