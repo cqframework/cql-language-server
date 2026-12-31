@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.opencds.cqf.cql.ls.server.utility.symlinkOrSkip
 import org.opencds.cqf.fhir.utility.Ids
 import org.opencds.cqf.fhir.utility.search.Searches
 import java.nio.file.Files
@@ -391,5 +392,25 @@ class FederatedTerminologyRepoTest {
         assertEquals(1, second.searchCalls)
         assertEquals(Bundle.BundleType.SEARCHSET, result.type)
         assertTrue(result.entry.isEmpty())
+    }
+
+    // -----------------------------------------------------------------------
+    // A workspace project whose value set folder is a symbolic link
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun search_valueSetFolderIsSymlink_findsValueSet() {
+        val shared = tempDir.resolve("shared-valuesets")
+        Files.createDirectories(shared)
+        shared.resolve("VS-LINKED.json").toFile().writeText(
+            """{"resourceType":"ValueSet","id":"VS-LINKED","url":"http://example.org/VS-LINKED"}""",
+        )
+        symlinkOrSkip(projectA.resolve("vocabulary/valueset"), shared)
+
+        val repo = FederatedTerminologyRepo.fromInputPaths(fhirContext, listOf(projectA))
+
+        assertEquals(listOf("VS-LINKED"), searchById(repo, "VS-LINKED").map { it.idElement.idPart })
+        val byUrl = repo.search(Bundle::class.java, ValueSet::class.java, Searches.byUrl("http://example.org/VS-LINKED"))
+        assertEquals(1, BundleUtil.toListOfResources(fhirContext, byUrl).size)
     }
 }

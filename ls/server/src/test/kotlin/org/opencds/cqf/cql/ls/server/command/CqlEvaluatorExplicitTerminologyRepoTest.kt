@@ -14,7 +14,6 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.Assumptions.abort
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
@@ -22,9 +21,9 @@ import org.junit.jupiter.params.provider.ValueSource
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.FederatedTerminologyRepo
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardCqlContent
 import org.opencds.cqf.cql.ls.server.repository.ig.standard.IgStandardRepository
+import org.opencds.cqf.cql.ls.server.utility.symlinkOrSkip
 import org.opencds.cqf.fhir.utility.search.Searches
 import org.slf4j.LoggerFactory
-import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
@@ -112,22 +111,6 @@ class CqlEvaluatorExplicitTerminologyRepoTest {
         assertEquals(setOf("vs1"), allValueSetIds(repoFor(tempDir)))
     }
 
-    /** Creates a symlink at [link] to [target], or aborts (skips) the test where symlinks aren't allowed (e.g. Windows CI). */
-    private fun symlinkOrSkip(
-        link: Path,
-        target: Path,
-    ): Path =
-        try {
-            Files.createSymbolicLink(link, target)
-        } catch (e: UnsupportedOperationException) {
-            abort("symbolic links are not supported here: ${e.message}")
-        } catch (e: IOException) {
-            // Includes FileSystemException ("A required privilege is not held by the client" on Windows).
-            abort("cannot create a symbolic link here: ${e.message}")
-        } catch (e: SecurityException) {
-            abort("cannot create a symbolic link here: ${e.message}")
-        }
-
     @Test
     fun `a terminologyUri that is a symlink to a folder finds the value sets in the target`() {
         val real = tempDir.resolve("real-vocab")
@@ -182,8 +165,7 @@ class CqlEvaluatorExplicitTerminologyRepoTest {
         val url = "http://example.org/ValueSet/vs"
         write(tempDir.resolve("vs.json"), """{"resourceType":"ValueSet","id":"vs","url":"$url","status":"active"}""")
         write(tempDir.resolve("archive/vs.json"), """{"resourceType":"ValueSet","id":"vs","url":"$url","status":"retired"}""")
-        // createExplicitRepo resolves the real path (e.g. /var -> /private/var on macOS), so the log uses it.
-        val real = tempDir.toRealPath()
+        // Logged paths are under the folder as given, not resolved (on macOS /var stays /var).
 
         // The scan is parallel; repeat with fresh repositories so an order-dependent winner shows up.
         repeat(20) { attempt ->
@@ -197,8 +179,8 @@ class CqlEvaluatorExplicitTerminologyRepoTest {
             assertTrue(
                 warnings.any {
                     it.contains("ValueSet/vs") &&
-                        it.contains(real.resolve("vs.json").toString()) &&
-                        it.contains(real.resolve("archive").resolve("vs.json").toString())
+                        it.contains(tempDir.resolve("vs.json").toString()) &&
+                        it.contains(tempDir.resolve("archive").resolve("vs.json").toString())
                 },
                 "attempt $attempt: expected a duplicate-id warning naming both paths: $warnings",
             )

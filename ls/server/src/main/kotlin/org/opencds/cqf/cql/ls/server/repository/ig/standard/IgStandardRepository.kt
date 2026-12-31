@@ -31,6 +31,7 @@ import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 
@@ -365,6 +366,14 @@ open class IgStandardRepository : IRepository {
      * can't both be kept. The scan logs a warning naming the id and both paths, and keeps the
      * file chosen by [duplicateIdOrder] (the one nearest the scan folder). This applies in both
      * modes; it is a warning, not an error.
+     *
+     * Symbolic links: the folder the scan starts at (the root, a category folder or a per-type
+     * folder, depending on the layout) may be a link; it is resolved with [Path.toRealPath]
+     * before walking, because `Files.walk` without FOLLOW_LINKS yields only the link itself for
+     * a linked start folder. Each file found is mapped back under the folder as given, so
+     * [SOURCE_PATH_TAG], log messages and the resource cache use the same paths as [read] and
+     * [update]. Links to files inside the folder are read; links to folders inside it are not
+     * followed (no FOLLOW_LINKS, so no loops). A dangling link behaves like a missing folder.
      */
     @Suppress("UNCHECKED_CAST")
     protected open fun <T : IBaseResource> readDirectoryForResourceType(
@@ -375,6 +384,7 @@ open class IgStandardRepository : IRepository {
         typeResourceCache[cacheKey]?.let { return it as Map<IIdType, T> }
 
         val path = directoryForResource(resourceClass, igRepositoryCompartment)
+        // exists() follows links, so a dangling link is treated like a missing folder.
         if (!path.toFile().exists()) return emptyMap()
 
         val resources = ConcurrentHashMap<IIdType, T>()
@@ -385,8 +395,16 @@ open class IgStandardRepository : IRepository {
             }
 
         try {
-            Files.walk(path).use { paths ->
-                paths.filter { Files.isRegularFile(it) && resourceFileFilter(it) }
+            val realPath =
+                try {
+                    path.toRealPath()
+                } catch (e: NoSuchFileException) {
+                    // Removed (or the link target removed) since the exists() check: same as missing.
+                    return emptyMap()
+                }
+            Files.walk(realPath).use { paths ->
+                paths.map { if (realPath == path) it else path.resolve(realPath.relativize(it)) }
+                    .filter { Files.isRegularFile(it) && resourceFileFilter(it) }
                     .parallel()
                     .map { readForScan(it) }
                     .filter { it != null }
