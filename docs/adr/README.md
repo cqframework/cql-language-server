@@ -26,3 +26,4 @@ Related ADR folders:
 | --- | --- | --- |
 | [0001](0001-runtime-network-access.md) | Runtime network access (FHIR packages, proxies, TLS) | Accepted |
 | [0002](0002-typescript-client-api.md) | A TypeScript client API with a temporary JVM implementation | Proposed |
+| [0003](0003-gradle-build-for-kmp.md) | Build with Gradle to add a Kotlin Multiplatform target | Proposed |
